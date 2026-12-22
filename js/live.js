@@ -123,7 +123,10 @@
     return decodeEnt(String(s || '').replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
   }
   function cleanExtract(s) {
-    return stripHTML(s).replace(/\[\d+\]/g, '').replace(/\(\s*\)/g, '').replace(/\s+([.,])/g, '$1').trim();
+    let t = stripHTML(s).replace(/\[\d+\]/g, '').replace(/\(\s*\)/g, '').replace(/\s+([.,])/g, '$1').trim();
+    // 위키 문단 제목(== … ==)부터 뒤는 소개글에서 잘라 낸다
+    t = t.replace(/\s*==+\s*[^=]{1,40}?\s*==+[\s\S]*$/, '').trim();
+    return t;
   }
   function hash(str) {
     let h = 5381;
@@ -549,22 +552,28 @@
       const ctx = before + ' ' + after;
       let score = 0;
       if (/길이|몸길이|체장|전장|키|높이|날개폭|너비|폭|length|long|tall|height|wingspan|span|size|measures|reaches|grows/.test(ctx)) score += 5;
-      if (/최대|약|정도|이르|up to|about|around|maximum|max|approximately/.test(ctx)) score += 1.5;
-      if (/무게|체중|kg|킬로그램|weight|weigh|ton|톤|년|만 |million|years|속도|km\/h|km\/h|per hour|시속/.test(ctx)) score -= 4;
+      if (/몸길이|전체\s*길이|체장|전장|body length|total length|head-body/.test(before)) score += 3;
+      if (/꼬리\s*길이|tail/.test(before)) score -= 2;
+      if (/최대|약|이르|up to|about|around|maximum|max|approximately/.test(ctx)) score += 1;
+      if (/정도/.test(after)) score -= 0.5;
+      if (/무게|체중|kg|킬로그램|weight|weigh|ton|톤|년|만 |million|years|속도|km\/h|per hour|시속/.test(ctx)) score -= 4;
       if (/긴|길고|long(?:er|est)?\b/.test(after) && !/길이/.test(ctx)) score += 2;
       score += Math.min(2, Math.log10(mid * 100 + 1));
-      cands.push({ loM, hiM, mid, score, raw: m[0], unit: m[3] });
+      cands.push({ loM, hiM, mid, score, raw: m[0], unit: m[3], idx: m.index });
     }
     if (!cands.length) return null;
-    cands.sort((x, y) => y.score - x.score);
+    cands.sort((x, y) => y.score - x.score || x.idx - y.idx);
     const best = cands[0];
     if (best.score < 0) return null;
-    const fmt = (v) => v >= 10 ? (Math.round(v * 10) / 10).toString() : (v >= 1 ? (Math.round(v * 100) / 100).toString() : (v * 100).toFixed(v < 0.02 ? 1 : 0));
+    const fmtVal = (v) => {
+      if (v >= 1) return (Math.round(v * 100) / 100) + ' m';
+      return (Math.round(v * 1000) / 10) + ' cm';
+    };
     let label = '몸길이';
     const contextAll = t.slice(Math.max(0, t.indexOf(best.raw) - 60), t.indexOf(best.raw) + best.raw.length + 24);
     if (/날개폭|wing ?span|wingspan/i.test(contextAll)) label = '날개폭';
     else if (/키|높이|height|tall/i.test(contextAll) && !/몸길이|length/i.test(contextAll)) label = '키';
-    const sizeText = best.loM === best.hiM ? label + ' 약 ' + fmt(best.mid) + ' m' : label + ' ' + fmt(best.loM) + '~' + fmt(best.hiM) + ' m';
+    const sizeText = best.loM === best.hiM ? label + ' 약 ' + fmtVal(best.mid) : label + ' ' + fmtVal(best.loM) + '~' + fmtVal(best.hiM);
     return { sizeM: Math.round(best.mid * 1000) / 1000, lo: best.loM, hi: best.hiM, label, sizeText };
   }
 
@@ -694,7 +703,7 @@
     let enUrl = cand.enUrl || '';
     const needEn = !koText || koText.length < 90 || out.extinct;
     if (needEn) {
-      const titleTry = [out.enName, (cand.enName || ''), out.sci, out.name].filter((t) => t && !hasKo(t));
+      const titleTry = [out.sci, out.enName, (cand.enName || '')].filter((t, i, a) => t && !hasKo(t) && a.indexOf(t) === i);
       const tried = new Set();
       for (const tt of titleTry.slice(0, 2)) {
         if (tried.has(tt)) continue; tried.add(tt);

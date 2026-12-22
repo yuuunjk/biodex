@@ -27,8 +27,10 @@
   function loadDex() {
     try {
       const raw = JSON.parse(localStorage.getItem(DEX_KEY) || '[]');
-      if (Array.isArray(raw)) return { builtin: Array.isArray(raw.builtin) ? raw.builtin : [], live: Array.isArray(raw.live) ? raw.live : [] };
-      if (Array.isArray(raw)) return { builtin: raw, live: [] };
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        return { builtin: Array.isArray(raw.builtin) ? raw.builtin : [], live: Array.isArray(raw.live) ? raw.live : [] };
+      }
+      if (Array.isArray(raw)) return { builtin: raw.filter((x) => typeof x === 'string'), live: [] };
     } catch (e) { /* 무시 */ }
     return { builtin: [], live: [] };
   }
@@ -328,7 +330,7 @@
       <div class="sb-head"><span class="t">사람과의 크기 비교</span><span class="e">SIZE COMPARISON</span><span class="r">성체 기준 · 사람 1.75 m</span></div>
       ${rows.map((r) => `<div class="srow"><div class="sl"><span>${esc(r.label)}</span><b>${esc(r.val)}</b></div><div class="track"><div class="fill ${r.cls}" style="width:${r.pct.toFixed(1)}%"></div></div></div>`).join('')}
       <div class="scale">${ticks}</div>
-      <div class="sb-cap">사람(1.75 m)과 견주면 ${esc(m.name)}의 ${esc(m.sizeLabel || '몸길이')}은 사람의 ${ratioText} 크기예요. · ${basis}</div>
+      <div class="sb-cap">사람(1.75 m)과 견주면 ${esc(m.name)} (${esc(m.sizeLabel || '몸길이')}) — 사람의 ${ratioText} 크기예요. · ${basis}</div>
     </div>`;
   }
 
