@@ -343,7 +343,7 @@ a.sbadge:hover{border-color:rgba(233,180,92,.55)}
   .tab{flex:none;height:38px;padding:0 14px;font-size:14.5px;gap:6px}
   .tab.on{padding:0 17px}
   .tabs .rule{display:none}
-  .tabs .cnt{flex:none;margin-left:8px;font-size:12px;padding-right:2px}
+  .tabs .cnt{display:none}
   .view{padding:10px 16px 36px}
   .home-hero{grid-template-columns:1fr;border-radius:22px}
   .hh-media{aspect-ratio:16/9;min-height:0}
