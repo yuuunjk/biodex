@@ -1,0 +1,18 @@
+{
+  "name": "탐험도감",
+  "short_name": "탐험도감",
+  "description": "동물·곤충·공룡을 한곳에서 탐험하는 도감. 71종을 기본 수록하고, 없는 생물은 위키백과·iNaturalist·PBDB에서 실시간으로 찾아 한국어로 보여 줍니다.",
+  "lang": "ko",
+  "dir": "ltr",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#08191a",
+  "theme_color": "#0b2124",
+  "categories": ["education", "books", "reference"],
+  "icons": [
+    { "src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "./icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "./icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
