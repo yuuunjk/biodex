@@ -428,6 +428,7 @@
     const noTag = m.builtin ? `NO. ${m.no}` : '실시간 도감';
     const sciLine = `<div class="sci">${esc(m.sci || '')} <span>${[m.author ? '· ' + m.author : '', m.enName ? '· ' + m.enName : ''].filter(Boolean).join(' ')}</span></div>`;
     const obsText = m.builtin ? `야생 관찰 · ${m.habitat}` : `실시간 탐험 · ${m.obs ? '관찰 기록 ' + Number(m.obs).toLocaleString('ko-KR') + '건' : (m.grp || '생물')}`;
+    const catChipText = (!m.grp || m.grp === cm.ko) ? cm.ko : `${cm.ko} · ${m.grp}`;
 
     /* 관련 생물 */
     let simList = [], nextList = [];
@@ -454,7 +455,7 @@
             <span class="br tl"></span><span class="br tr"></span><span class="br bl"></span><span class="br brr"></span>
             <div class="top">
               <span class="obs${m.live ? ' live' : ''}"><i></i><span>${esc(obsText)}</span></span>
-              <span class="cat-chip">${cm.emoji} ${esc(cm.ko)} · ${esc(m.grp || '')}</span>
+              <span class="cat-chip">${cm.emoji} ${esc(catChipText)}</span>
             </div>
             <div class="bot">
               <div>
@@ -505,7 +506,7 @@
             <div class="ph-img" ${cand.img ? 'hidden' : ''} style="position:absolute;inset:0"><span class="em" style="font-size:72px">🔎</span></div>
             <div class="shade"></div>
             <span class="br tl"></span><span class="br tr"></span><span class="br bl"></span><span class="br brr"></span>
-            <div class="top"><span class="obs live"><i></i><span>실시간 탐험 · 정보를 불러오는 중</span></span><span class="cat-chip">${cm.emoji} ${esc(cm.ko)} · ${esc(cand.grp || '')}</span></div>
+            <div class="top"><span class="obs live"><i></i><span>실시간 탐험 · 정보를 불러오는 중</span></span><span class="cat-chip">${cm.emoji} ${esc((cand.grp && cand.grp !== cm.ko) ? cm.ko + ' · ' + cand.grp : cm.ko)}</span></div>
             <div class="bot"><div><div class="eyebrow">${esc((cand.enName || cand.sci || cand.name || '').toUpperCase())}</div><h1>${esc(cand.name)}${cand.sci ? ` <em>${esc(cand.sci)}</em>` : ''}</h1><div class="cls">${esc(cm.ko)} · ${esc(cand.grp || '')}</div></div></div>
           </div>
         </aside>
