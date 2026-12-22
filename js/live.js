@@ -19,6 +19,7 @@
     'Scorpiones': '전갈목', 'Squamata': '뱀목', 'Testudines': '거북목', 'Accipitriformes': '수리목', 'Strigiformes': '올빼미목',
     'Sphenisciformes': '펭귄목', 'Lamniformes': '악상어목', 'Myliobatiformes': '매가오리목', 'Pterosauria': '익룡목',
     'Plesiosauria': '수장룡목', 'Saurischia': '용반목', 'Ornithischia': '조반목', 'Theropoda': '수각류', 'Sauropoda': '용각류',
+    'Dinosauria': '공룡류', 'Sauropodomorpha': '용각형류', 'Maniraptora': '테리노사우루스류', 'Mosasauridae': '모사사우루스과',
     'Ceratopsia': '각룡류', 'Ankylosauria': '곡룡류', 'Ornithopoda': '조각류', 'Hadrosauridae': '하드로사우루스과',
     'Tyrannosauridae': '티라노사우루스과', 'Ceratopsidae': '케라톱스과', 'Spinosauridae': '스피노사우루스과',
     'Stegosauridae': '스테고사우루스과', 'Ankylosauridae': '안킬로사우루스과', 'Brachiosauridae': '브라키오사우루스과',
@@ -326,7 +327,9 @@
     if (!a && !b) return '';
     if (a && b) {
       if (rec.tei === rec.tli) return a[1] + ' (' + a[0] + ')';
-      return (a[1] === b[1] ? b[1] : b[1]) + ' (' + a[0] + ' ~ ' + b[0] + ')';
+      const pa = a[1].split(' ')[0], pb = b[1].split(' ')[0];
+      const period = pa === pb ? (a[1] === b[1] ? a[1] : pa) : pa + '~' + pb;
+      return period + ' (' + a[0] + ' ~ ' + b[0] + ')';
     }
     const x = a || b;
     return x[1] + ' (' + x[0] + ')';
@@ -361,20 +364,41 @@
       cands.push(c);
     });
 
-    // 2) 한국어 위키백과 연결
+    const hasWord = (hay, word) => {
+      if (!word || word.length < 3) return false;
+      try { return new RegExp('\\b' + escRe(word) + '\\b', 'i').test(hay); } catch (e) { return hay.indexOf(word) >= 0; }
+    };
+    const speciesFirst = cands.slice().sort((a, b) => {
+      const w = (c) => (c.rank === 'species' || c.rank === 'subspecies') ? 0 : 1;
+      return w(a) - w(b);
+    });
+    const genusUsed = new Set();
     ko.forEach((k) => {
       if (/태풍|동음이의|목록|분류:|^[0-9]|\d+년|\d+월/.test(k.title)) return;
-      let hit = null;
-      for (const c of cands) {
-        const sciLow = (c.sci || '').toLowerCase();
-        const genus = sciLow.split(' ')[0];
+      const kTitleLow = k.title.toLowerCase();
+      const kExtLow = k.extract.toLowerCase();
+      let hit = null, strong = false;
+      // ① 이름·학명(두 단어)이 제목 또는 본문에 정확히 있으면 강한 매칭
+      for (const c of speciesFirst) {
         const names = [c.name, c.enName].filter(Boolean).map((s) => s.toLowerCase());
-        if (names.indexOf(k.title.toLowerCase()) >= 0 || (sciLow && k.extract.toLowerCase().includes(sciLow)) ||
-            (sciLow && k.title.toLowerCase() === sciLow) || (c.enName && k.title.toLowerCase() === c.enName.toLowerCase()) ||
-            (genus && genus.length > 4 && k.extract.toLowerCase().includes(genus + ' '))) { hit = c; break; }
+        const sciLow = (c.sci || '').toLowerCase();
+        const binomial = sciLow.indexOf(' ') > 0;
+        if (names.indexOf(kTitleLow) >= 0 || (sciLow && kTitleLow === sciLow)) { hit = c; strong = true; break; }
+        if (binomial && hasWord(kExtLow, sciLow)) { hit = c; strong = true; break; }
+      }
+      // ② 속명만 맞으면 같은 속에서 위백 문서가 아직 없는 종에만, 한 속에 한 문서만
+      if (!hit) {
+        for (const c of speciesFirst) {
+          if (c.wikiTitle) continue;
+          const genus = (c.sci || '').toLowerCase().split(' ')[0];
+          if (genus && genus.length > 4 && !genusUsed.has(genus) && hasWord(kExtLow, genus)) { hit = c; strong = false; break; }
+        }
       }
       if (hit) {
+        if (hit.wikiTitle && !strong) { usedKo.add(k.title); return; }
         hit.wikiTitle = k.title; hit.koDesc = k.extract; hit.koUrl = k.url; hit.koThumb = k.thumb;
+        const g = (hit.sci || '').toLowerCase().split(' ')[0];
+        if (g) genusUsed.add(g);
         if (!hit.img) hit.img = k.thumb;
         if (!hasKo(hit.name) && hasKo(k.title)) {
           if (!hit.enName && !/^[A-Z][a-z]+ [a-z]{2,}$/.test(hit.name)) hit.enName = hit.name;
@@ -462,10 +486,10 @@
       if (nm === ql || en === ql || sci === ql) s += 120;
       else if (nm.startsWith(ql) || en.startsWith(ql) || sci.startsWith(ql)) s += 55;
       else if (nm.indexOf(ql) >= 0 || en.indexOf(ql) >= 0 || sci.indexOf(ql) >= 0) s += 25;
-      if (c.rank === 'species') s += 30;
+      if (c.rank === 'species' || c.rank === 'subspecies') s += 62;
       else if (c.rank === 'genus') s += 6;
       s += Math.min(20, Math.log10((c.obs || 0) + 1) * 8);
-      if (c.wikiTitle) s += 28;
+      if (c.wikiTitle) s += 22;
       if (c.pbdb) s += 8;
       c.score = s;
     });
@@ -478,7 +502,26 @@
       if (seenKey.has(c.key) || seenKey.has(norm)) continue;
       const genusKey = (c.sci || '').toLowerCase().split(' ')[0];
       const nameKey = (c.name || '').toLowerCase();
-      if (genusKey && seenGenus.has(genusKey)) continue;
+      if (genusKey && seenGenus.has(genusKey)) {
+        const prev = seenGenus.get(genusKey);
+        const prevSpecies = prev.rank === 'species' || prev.rank === 'subspecies';
+        const curSpecies = c.rank === 'species' || c.rank === 'subspecies';
+        if (curSpecies && !prevSpecies) {
+          // 종이 속보다 뒤에 정렬된 경우 종으로 교체하고 이전 속 정보(위백 등)를 옮긴다
+          if (!c.wikiTitle && prev.wikiTitle) { c.wikiTitle = prev.wikiTitle; c.koDesc = prev.koDesc; c.koUrl = prev.koUrl; c.koThumb = prev.koThumb; }
+          if (!c.img && prev.img) c.img = prev.img;
+          if (!c.pbdb && prev.pbdb) c.pbdb = prev.pbdb;
+          prev.src.forEach((x) => { if (c.src.indexOf(x) < 0) c.src.push(x); });
+          const idx = dedup.indexOf(prev);
+          if (idx >= 0) dedup[idx] = c;
+          seenGenus.set(genusKey, c);
+        } else if (!prev.wikiTitle && c.wikiTitle) {
+          prev.wikiTitle = c.wikiTitle; prev.koDesc = c.koDesc; prev.koUrl = c.koUrl; prev.koThumb = c.koThumb;
+          if (!prev.img && c.img) prev.img = c.img;
+          if (prev.src.indexOf('한국어 위키백과') < 0) prev.src.push('한국어 위키백과');
+        }
+        continue;
+      }
       if (!genusKey && [...seenGenus.values()].some((x) => (x.name || '').toLowerCase() === nameKey)) continue;
       seenKey.add(c.key); seenKey.add(norm);
       if (genusKey) seenGenus.set(genusKey, c);
@@ -533,7 +576,7 @@
   /* ───── 크기 · 서식지 · 식성 추출 ───── */
   const UNIT_M = { km: 1000, m: 1, 미터: 1, meter: 1, meters: 1, metre: 1, metres: 1, cm: 0.01, 센티미터: 0.01, centimeter: 0.01, centimeters: 0.01, centimetre: 0.01, centimetres: 0.01, mm: 0.001, 밀리미터: 0.001, millimeter: 0.001, millimeters: 0.001, millimetre: 0.001, millimetres: 0.001, ft: 0.3048, feet: 0.3048 };
 
-  function parseSize(text) {
+  function parseSize(text, opts) {
     if (!text) return null;
     const t = String(text);
     const re = /(\d+(?:[.,]\d+)?)\s*(?:(?:~|-|–|—|to|에서)\s*(\d+(?:[.,]\d+)?)\s*)?(km|m|cm|mm|미터|센티미터|밀리미터|킬로미터|meters?|metres?|centimeters?|centimetres?|millimeters?|millimetres?|feet|ft)\b/gi;
@@ -559,24 +602,36 @@
       if (/꼬리\s*길이|tail/.test(before)) score -= 2;
       if (/최대|약|이르|up to|about|around|maximum|max|approximately/.test(ctx)) score += 1;
       if (/정도/.test(after)) score -= 0.5;
+      if (/^\s*(?:길이로|정도로|높이로|두께|폭으로)/.test(after) && !/몸길이|전체\s*길이|체장|의\s*길이|는\s*길이|은\s*길이/.test(before)) score -= 3;
       if (/무게|체중|kg|킬로그램|weight|weigh|ton|톤|년|만 |million|years|속도|km\/h|per hour|시속/.test(ctx)) score -= 4;
       if (/긴|길고|long(?:er|est)?\b/.test(after) && !/길이/.test(ctx)) score += 2;
       score += Math.min(2, Math.log10(mid * 100 + 1));
       cands.push({ loM, hiM, mid, score, raw: m[0], unit: m[3], idx: m.index });
     }
     if (!cands.length) return null;
-    cands.sort((x, y) => y.score - x.score || x.idx - y.idx);
-    const best = cands[0];
+    let pool = cands;
+    if (opts && opts.preferLarge) {
+      // 공룡·선사 생물은 2 m 미만 수치(투구·발톱·돛 높이 등)를 몸길이로 잘못 잡지 않는다
+      const big = cands.filter((c) => c.mid >= 2);
+      if (!big.length) return null;
+      pool = big;
+    }
+    pool.sort((x, y) => y.score - x.score || x.idx - y.idx);
+    const best = pool[0];
     if (best.score < 0) return null;
-    const fmtVal = (v) => {
-      if (v >= 1) return (Math.round(v * 100) / 100) + ' m';
-      return (Math.round(v * 1000) / 10) + ' cm';
-    };
+    const fmtNum = (v) => String(Math.round(v * 100) / 100);
     let label = '몸길이';
     const contextAll = t.slice(Math.max(0, t.indexOf(best.raw) - 60), t.indexOf(best.raw) + best.raw.length + 24);
     if (/날개폭|wing ?span|wingspan/i.test(contextAll)) label = '날개폭';
     else if (/키|높이|height|tall/i.test(contextAll) && !/몸길이|length/i.test(contextAll)) label = '키';
-    const sizeText = best.loM === best.hiM ? label + ' 약 ' + fmtVal(best.mid) : label + ' ' + fmtVal(best.loM) + '~' + fmtVal(best.hiM);
+    let sizeText;
+    if (best.loM === best.hiM) {
+      sizeText = label + ' 약 ' + (best.mid >= 1 ? fmtNum(best.mid) + ' m' : Math.round(best.mid * 100) + ' cm');
+    } else if (best.hiM >= 1) {
+      sizeText = label + ' ' + fmtNum(best.loM) + '~' + fmtNum(best.hiM) + ' m';
+    } else {
+      sizeText = label + ' ' + Math.round(best.loM * 100) + '~' + Math.round(best.hiM * 100) + ' cm';
+    }
     return { sizeM: Math.round(best.mid * 1000) / 1000, lo: best.loM, hi: best.hiM, label, sizeText };
   }
 
@@ -614,14 +669,21 @@
   function parseHabitat(text) {
     if (!text) return '';
     const t = String(text).replace(/\s+/g, ' ');
-    let m = t.match(/[^.!?。]*(?:서식|분포)(?:한다|하는|하며|하는 곳| 지역| 범위)[^.!?。]*[.!?。]?/);
-    if (!m) m = t.match(/[^.!?。]*(?:살고 있다|살았던|사는 곳|서식지)[^.!?。]*/);
-    if (m) {
-      let s = m[0].trim();
-      s = s.replace(/^.*?(서식지?는?|분포는?|주로)\s*/, (x) => x.length < 24 ? '' : '');
-      s = s.replace(/\s+/g, ' ').replace(/^[,·\-\s]+/, '').replace(/[.!?。]$/, '');
-      if (s.length > 44) s = s.slice(0, 42).replace(/\s+\S*$/, '') + '…';
-      if (s.length >= 4) return s;
+    const S = splitSentences(t);
+    for (const sent of S) {
+      if (/서식|분포|서식지/.test(sent) && !/년 전|화석|시대에 살|\b(?:mya|million years)\b/i.test(sent)) {
+        const clean = String(sent).replace(/\([^)]*\)/g, ' ').replace(/\(\s*\)/g, ' ');
+        let out = '';
+        const m = clean.match(/([가-힣A-Za-z][가-힣A-Za-z·,\s]{1,60}?)(?:에|에서|의)\s*(?:서식|분포|서식지)/);
+        if (m) out = m[1];
+        else {
+          const m2 = clean.match(/서식지?는\s*([^.!?。]{2,42})/);
+          if (m2) out = m2[1];
+        }
+        out = out.split(/이며,|이고,|,?\s*그리고\s*/).pop();
+        out = out.replace(/^.*?(?:주로|주로는|서식지?는|분포는|모식종은|또는)\s*/, '').replace(/[.!?。]$/, '').trim();
+        if (out.length >= 2 && out.length <= 46) return out;
+      }
     }
     return '';
   }
@@ -750,7 +812,7 @@
 
     // 4) 스펙 추출
     const allText = [koText, enText].filter(Boolean).join(' ');
-    const size = parseSize(allText);
+    const size = parseSize(allText, { preferLarge: !!out.extinct });
     const weight = parseWeight(allText);
     const diet = parseDiet(allText);
     let habitat = parseHabitat(koText);
