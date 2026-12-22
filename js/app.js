@@ -188,7 +188,7 @@
 
   /* ───── 내 도감 ───── */
   function renderMyDex() {
-    const savedBuiltin = dex.builtin.map((id) => byId.get(id)).filter(Boolean);
+    const savedBuiltin = dex.builtin.map((id) => byId.get(id)).filter(Boolean).map(builtinModel);
     const savedLive = dex.live || [];
     const total = savedBuiltin.length + savedLive.length;
     let html = `<div class="sec-head"><h2>⭐ 내 도감 <span class="sub">${total} COLLECTED</span></h2>
