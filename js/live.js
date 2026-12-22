@@ -260,11 +260,14 @@
 
   function extractSci(text) {
     if (!text) return '';
-    let m = text.match(/학명\s*[:：]?\s*([A-Z][a-z]+(?:\s+[a-z]+){1,2})/);
+    let m = text.match(/학명\s*[:：]?\s*([A-Z][a-z]+(?:\s+[a-z]+){0,2})/);
     if (m) return m[1].trim();
     m = text.match(/\(\s*([A-Z][a-z]+ [a-z]{3,})(?:\s+[A-Z][a-z]+)?\s*[,)]/);
     if (m) return m[1].trim();
     m = text.match(/\b([A-Z][a-z]{2,} [a-z]{3,})\b/);
+    if (m) return m[1].trim();
+    // 속명만 있는 경우 (예: 스피노사우루스(Spinosaurus)) → 영문 재조회에 사용
+    m = text.match(/\(\s*([A-Z][a-z]{3,})\s*\)/);
     return m ? m[1].trim() : '';
   }
   function extractEnName(text) {
