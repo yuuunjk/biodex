@@ -12,6 +12,7 @@
 }
 *{box-sizing:border-box;margin:0;padding:0}
 html,body{min-height:100%;background:#08191a;overflow-x:hidden}
+body{min-height:100vh}
 body{
   font-family:'BusanDandi','Noto Sans KR','Noto Sans CJK KR',sans-serif;font-weight:500;word-break:keep-all;color:var(--ink);
   -webkit-font-smoothing:antialiased;text-rendering:geometricPrecision;
