@@ -119,6 +119,106 @@
   const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const normQuery = (q) => String(q || '').trim().toLowerCase().replace(/\s+/g, ' ');
 
+  /* ───── 한글 자모 분해 · 유사도 · 흔한 철자 교정 (내장·실시간 검색 공용) ───── */
+  const CHO_LIST = 'ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ';
+  const JUNG_LIST = 'ㅏㅐㅑㅒㅓㅔㅕㅖㅗㅘㅙㅚㅛㅜㅝㅞㅟㅠㅡㅢㅣ';
+  const JONG_LIST = ['', 'ㄱ','ㄲ','ㄳ','ㄴ','ㄵ','ㄶ','ㄷ','ㄹ','ㄺ','ㄻ','ㄼ','ㄽ','ㄾ','ㄿ','ㅀ','ㅁ','ㅂ','ㅄ','ㅅ','ㅆ','ㅇ','ㅈ','ㅊ','ㅋ','ㅌ','ㅍ','ㅎ'];
+  const SPELL_FIXES = [['사우르스', '사우루스'], ['토프스', '톱스'], ['렙터', '랩터'], ['랍터', '랩터']];
+  const KO_SYNONYMS = { '맘모스': '매머드', '마모스': '매머드', '마무스': '매머드', '벨로시랩터': '벨로키랍토르' };
+  const EN_FIXES = { 'capibara': 'capybara', 'capibarra': 'capybara', 'tyranosaurus': 'tyrannosaurus', 'tyranasaurus': 'tyrannosaurus', 'velocireptor': 'velociraptor', 'velosiraptor': 'velociraptor', 'velocirraptor': 'velociraptor', 'mamoth': 'mammoth', 'mamouth': 'mammoth', 'brachiosaur': 'brachiosaurus', 'triceratop': 'triceratops', 'pteranadon': 'pteranodon' };
+
+  function normalizeKoSpelling(s) {
+    let t = String(s == null ? '' : s).toLowerCase();
+    for (let i = 0; i < SPELL_FIXES.length; i++) t = t.split(SPELL_FIXES[i][0]).join(SPELL_FIXES[i][1]);
+    return t;
+  }
+  function spellingVariants(q) {
+    const s = String(q || '').trim();
+    if (!s) return [];
+    const out = [];
+    const push = (v) => { v = String(v || '').trim(); if (v && v !== s && out.indexOf(v) < 0) out.push(v); };
+    const low = s.toLowerCase();
+    const fixed = low.split('사우르스').join('사우루스').split('토프스').join('톱스').split('렙터').join('랩터').split('랍터').join('랩터');
+    if (fixed !== low) push(fixed);
+    const syn = KO_SYNONYMS[fixed] || KO_SYNONYMS[low];
+    if (syn) push(syn);
+    const en = EN_FIXES[low];
+    if (en) push(en);
+    return out;
+  }
+  function decomposeJamo(text) {
+    const out = [];
+    const s = String(text == null ? '' : text).toLowerCase();
+    for (let i = 0; i < s.length; i++) {
+      const ch = s.charAt(i);
+      const o = s.charCodeAt(i);
+      if (o >= 0xAC00 && o <= 0xD7A3) {
+        const c = o - 0xAC00;
+        out.push(CHO_LIST.charAt(Math.floor(c / 588)));
+        out.push(JUNG_LIST.charAt(Math.floor((c % 588) / 28)));
+        const j = JONG_LIST[c % 28];
+        if (j) out.push(j);
+      } else if (o >= 0x3131 && o <= 0x318E) {
+        out.push(ch);
+      } else if ((o >= 48 && o <= 57) || (o >= 97 && o <= 122)) {
+        out.push(ch);
+      }
+    }
+    return out;
+  }
+  function jamoClass(ch) {
+    if ('ㄱㄲㅋ'.indexOf(ch) >= 0) return 'c:g';
+    if ('ㄷㄸㅌ'.indexOf(ch) >= 0) return 'c:d';
+    if ('ㅂㅃㅍ'.indexOf(ch) >= 0) return 'c:b';
+    if ('ㅅㅆ'.indexOf(ch) >= 0) return 'c:s';
+    if ('ㅈㅉㅊ'.indexOf(ch) >= 0) return 'c:j';
+    if ('ㅐㅔ'.indexOf(ch) >= 0) return 'v:e';
+    if ('ㅒㅖ'.indexOf(ch) >= 0) return 'v:ye';
+    if ('ㅙㅚㅞ'.indexOf(ch) >= 0) return 'v:we';
+    if ('ㅓㅗ'.indexOf(ch) >= 0) return 'v:eo';
+    if ('ㅡㅜ'.indexOf(ch) >= 0) return 'v:eu';
+    return '';
+  }
+  function jamoSubCost(a, b) {
+    if (a === b) return 0;
+    const ca = jamoClass(a), cb = jamoClass(b);
+    if (ca && ca === cb) return ca.charAt(0) === 'v' ? 0.35 : 0.32;
+    return 1;
+  }
+  // 자모 단위 가중 편집 거리 (쌍자음·거센소리·에/애·어/오·ㅡ/ㅜ 흔들림을 가깝게 보고, 첫 글자가 다르면 멀게 봅니다)
+  function jamoSimilarity(q, target) {
+    if (!q || !target) return 0;
+    const qa = normalizeKoSpelling(String(q).replace(/\s+/g, ''));
+    const tb = normalizeKoSpelling(String(target).replace(/\s+/g, ''));
+    if (!qa || !tb) return 0;
+    if (qa === tb) return 1;
+    const a = decomposeJamo(qa), b = decomposeJamo(tb);
+    if (!a.length || !b.length) return 0;
+    const n = a.length, m = b.length;
+    let prev = new Array(m + 1);
+    for (let j = 0; j <= m; j++) prev[j] = j;
+    for (let i = 1; i <= n; i++) {
+      const cur = new Array(m + 1); cur[0] = i;
+      for (let j = 1; j <= m; j++) {
+        let cost = jamoSubCost(a[i - 1], b[j - 1]);
+        if (cost > 0 && i === 1 && j === 1) cost *= 1.8;
+        const del = prev[j] + 1, ins = cur[j - 1] + 1, sub = prev[j - 1] + cost;
+        cur[j] = Math.min(del, ins, sub);
+      }
+      prev = cur;
+    }
+    return Math.max(0, 1 - prev[m] / Math.max(n, m));
+  }
+  function chosungOf(text) {
+    let out = '';
+    const s = String(text || '');
+    for (let i = 0; i < s.length; i++) {
+      const o = s.charCodeAt(i);
+      if (o >= 0xAC00 && o <= 0xD7A3) out += CHO_LIST.charAt(Math.floor((o - 0xAC00) / 588));
+    }
+    return out;
+  }
+
   function decodeEnt(s) {
     return String(s || '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&#x27;/g, "'").replace(/&nbsp;/g, ' ');
   }
@@ -291,10 +391,10 @@
     if (hit && Array.isArray(hit.cands) && Date.now() - (hit.t || 0) < CACHE_TTL) return hit;
     return null;
   }
-  function setSearchCache(q, cands, counts) {
+  function setSearchCache(q, cands, counts, corrected) {
     if (!cands || !cands.length) return;
     const all = readCache(CACHE_SEARCH_KEY);
-    all[normQuery(q)] = { t: Date.now(), cands: cands.slice(0, 12), counts: counts || null };
+    all[normQuery(q)] = { t: Date.now(), cands: cands.slice(0, 12), counts: counts || null, corrected: corrected || null };
     pruneCache(all, CACHE_SEARCH_MAX);
     writeCache(CACHE_SEARCH_KEY, all);
   }
@@ -361,21 +461,40 @@
     return BIO_HINT.test(e.slice(0, 420));
   }
 
+  // 문서 요약 — Action API라 없는 문서도 404 응답 없이 조용히 null (콘솔 오류 0)
   async function wikiSummary(lang, title) {
     if (!title) return null;
-    const url = 'https://' + lang + '.wikipedia.org/api/rest_v1/page/summary/' + encodeURIComponent(title) + '?redirect=true';
-    const d = await fetchJSON(url, 7500);
-    if (!d || d.type === 'disambiguation' || !d.extract) return null;
-    const rawThumb = (d.thumbnail && d.thumbnail.source) || (d.originalimage && d.originalimage.source) || '';
-    return {
-      title: d.title || title,
-      extract: cleanExtract(d.extract),
-      rawExtract: cleanPlain(d.extract),
-      thumb: wikiThumb(rawThumb, 960),
-      description: d.description || '',
-      url: (d.content_urls && d.content_urls.desktop && d.content_urls.desktop.page) || ('https://' + lang + '.wikipedia.org/wiki/' + encodeURIComponent(d.title || title)),
-      lang: lang
-    };
+    try {
+      const params = new URLSearchParams({
+        action: 'query', format: 'json', formatversion: '2', origin: '*', redirects: '1', titles: title,
+        prop: 'extracts|pageimages|description|info|pageprops', exintro: '1', explaintext: '1', exsentences: '6',
+        piprop: 'thumbnail', pithumbsize: '960', inprop: 'url'
+      });
+      const d = await fetchJSON('https://' + lang + '.wikipedia.org/w/api.php?' + params.toString(), 8000);
+      const p = d && d.query && d.query.pages && d.query.pages[0];
+      if (!p || p.missing || !p.extract) return null;
+      if (p.pageprops && p.pageprops.disambiguation !== undefined) return null;
+      if (/\(동음이의\)/.test(p.title || '')) return null;
+      const raw = String(p.extract || '');
+      const rawThumb = (p.thumbnail && p.thumbnail.source) || '';
+      return {
+        title: p.title || title,
+        extract: cleanExtract(raw),
+        rawExtract: cleanPlain(raw),
+        thumb: wikiThumb(rawThumb, 960),
+        description: p.description || '',
+        url: p.fullurl || ('https://' + lang + '.wikipedia.org/wiki/' + encodeURIComponent(p.title || title)),
+        lang: lang
+      };
+    } catch (e) { return null; }
+  }
+
+  async function wikiOpenSearch(lang, q, limit = 5) {
+    try {
+      const params = new URLSearchParams({ action: 'opensearch', format: 'json', origin: '*', search: q, limit: String(limit), namespace: '0', redirects: 'resolve' });
+      const d = await fetchJSON('https://' + lang + '.wikipedia.org/w/api.php?' + params.toString(), 5000);
+      return (Array.isArray(d) && Array.isArray(d[1])) ? d[1].filter((x) => typeof x === 'string') : [];
+    } catch (e) { return []; }
   }
 
   async function wikiFull(lang, title) {
@@ -397,41 +516,76 @@
     };
   }
 
-  // 한국어 위키백과: 검색어 직접 문서(REST summary, 넘겨주기 해결) → list=search → 상위 문서 REST summary
+  // 한국어 위키백과: 직접 문서 → list=search(+제안) → 흔한 철자 교정 → opensearch → generator 보강
   async function koWikiSearch(q, limit = 8) {
     const out = [];
     const seen = new Set();
     const qLow = String(q || '').trim().toLowerCase();
+    const qNorm = normQuery(q);
+    const addItem = (s, direct, via) => {
+      if (!s || seen.has(s.title)) return false;
+      if (!isBioWiki(s.title, s.extract, s.description)) return false;
+      if (via) {
+        // 이미 검색어가 이름의 일부·앞부분이면(장수풍뎅→장수풍뎅이) 오타 교정이 아니라 일반 부분 검색
+        const a = normalizeKoSpelling(String(q || '').replace(/\s+/g, ''));
+        const b = normalizeKoSpelling(String(s.title || '').replace(/\s+/g, ''));
+        if (a && b && (b.indexOf(a) >= 0 || a.indexOf(b) >= 0)) via = '';
+      }
+      seen.add(s.title);
+      const it = wikiItem(s, direct);
+      if (via) it.via = via;
+      out.push(it);
+      return true;
+    };
+    // 1) 검색어와 같은 이름의 문서 (넘겨주기 해결)
     if (hasKo(q)) {
-      try {
-        const s = await wikiSummary('ko', q);
-        if (s && isBioWiki(s.title, s.extract, s.description)) {
-          out.push(wikiItem(s, true));
-          seen.add(s.title);
-        }
-      } catch (e) { /* 직접 문서 없음 */ }
+      try { const s = await wikiSummary('ko', q); addItem(s, true); } catch (e) { /* 직접 문서 없음 */ }
     }
+    // 2) list=search (+ 검색 제안)
     let titles = [];
+    let suggestion = '';
     try {
       const params = new URLSearchParams({
         action: 'query', format: 'json', formatversion: '2', origin: '*', list: 'search',
-        srsearch: q, srlimit: String(limit), srnamespace: '0'
+        srsearch: q, srlimit: String(limit), srnamespace: '0', srinfo: 'suggestion', srprop: 'suggestion'
       });
       const d = await fetchJSON('https://ko.wikipedia.org/w/api.php?' + params.toString(), 8000);
       titles = ((d && d.query && d.query.search) || []).map((x) => x.title);
+      suggestion = (d && d.query && d.query.searchinfo && d.query.searchinfo.suggestion) || '';
     } catch (e) { titles = []; }
     const toFetch = titles.filter((t) => !seen.has(t)).slice(0, 4);
     const settled = await Promise.allSettled(toFetch.map((t) => wikiSummary('ko', t)));
-    settled.forEach((r, i) => {
+    settled.forEach((r) => {
       if (r.status !== 'fulfilled' || !r.value) return;
       const s = r.value;
-      if (seen.has(s.title)) return;
-      if (!isBioWiki(s.title, s.extract, s.description)) return;
-      seen.add(s.title);
-      out.push(wikiItem(s, s.title.toLowerCase() === qLow));
+      const tl = s.title.toLowerCase();
+      const similarTitle = tl.indexOf(qLow) < 0 && jamoSimilarity(q, s.title) >= 0.65;
+      addItem(s, tl === qLow, similarTitle ? 'search' : '');
     });
-    // REST가 막혔거나 결과가 너무 적으면 Action API 검색 추출로 보강
-    if (out.length < 2) {
+    const hasDirect = out.some((x) => x.direct);
+    // 3) 정확한 이름의 문서가 없으면: 흔한 철자 교정 → 위키백과 검색 제안 → opensearch
+    if (!hasDirect && !out.some((x) => x.via)) {
+      const variants = spellingVariants(q);
+      for (let i = 0; i < variants.length && i < 3; i++) {
+        if (out.some((x) => x.via)) break;
+        try { const s = await wikiSummary('ko', variants[i]); addItem(s, false, 'spelling'); } catch (e) { /* 무시 */ }
+      }
+      if (!out.some((x) => x.via) && suggestion && normQuery(suggestion) !== qNorm && !seen.has(suggestion) && jamoSimilarity(q, suggestion) >= 0.65) {
+        try { const s = await wikiSummary('ko', suggestion); addItem(s, false, 'suggestion'); } catch (e) { /* 무시 */ }
+      }
+      if (!out.some((x) => x.via)) {
+        const osTitles = await wikiOpenSearch('ko', q, 5);
+        let tried = 0;
+        for (let i = 0; i < osTitles.length && tried < 2 && !out.some((x) => x.via); i++) {
+          const t = osTitles[i];
+          if (seen.has(t) || jamoSimilarity(q, t) < 0.65) continue;
+          tried++;
+          try { const s = await wikiSummary('ko', t); addItem(s, false, 'opensearch'); } catch (e) { /* 무시 */ }
+        }
+      }
+    }
+    // 4) 결과가 너무 적고 교정 결과도 없으면 Action API 검색 추출로 보강
+    if (out.length < 2 && !out.some((x) => x.via)) {
       try {
         const params = new URLSearchParams({
           action: 'query', format: 'json', formatversion: '2', origin: '*', generator: 'search', gsrsearch: q,
@@ -468,18 +622,33 @@
   async function enSearch(q, limit = 4) {
     const out = [];
     const titles = [];
+    let suggestion = '';
     try {
-      const params = new URLSearchParams({ action: 'query', format: 'json', formatversion: '2', origin: '*', list: 'search', srsearch: q, srlimit: String(limit), srnamespace: '0' });
+      const params = new URLSearchParams({ action: 'query', format: 'json', formatversion: '2', origin: '*', list: 'search', srsearch: q, srlimit: String(limit), srnamespace: '0', srinfo: 'suggestion', srprop: 'suggestion' });
       const d = await fetchJSON('https://en.wikipedia.org/w/api.php?' + params.toString(), 8000);
       ((d && d.query && d.query.search) || []).forEach((x) => titles.push(x.title));
+      suggestion = (d && d.query && d.query.searchinfo && d.query.searchinfo.suggestion) || '';
     } catch (e) { return out; }
-    const settled = await Promise.allSettled(titles.slice(0, 3).map((t) => wikiSummary('en', t)));
-    settled.forEach((r) => {
-      if (r.status !== 'fulfilled' || !r.value) return;
-      const s = r.value;
+    const pushItem = (s) => {
+      if (!s || out.some((x) => x.title === s.title)) return;
       if (!isBioWiki(s.title, s.extract, s.description)) return;
       out.push({ title: s.title, extract: s.extract, rawExtract: s.rawExtract, thumb: s.thumb, url: s.url, desc: s.description });
-    });
+    };
+    const settled = await Promise.allSettled(titles.slice(0, 3).map((t) => wikiSummary('en', t)));
+    settled.forEach((r) => { if (r.status === 'fulfilled') pushItem(r.value); });
+    if (!out.length && suggestion && normQuery(suggestion) !== normQuery(q) && jamoSimilarity(q, suggestion) >= 0.65) {
+      try { pushItem(await wikiSummary('en', suggestion)); } catch (e) { /* 무시 */ }
+    }
+    if (!out.length) {
+      const osTitles = await wikiOpenSearch('en', q, 5);
+      let tried = 0;
+      for (let i = 0; i < osTitles.length && tried < 2 && !out.length; i++) {
+        const t = osTitles[i];
+        if (jamoSimilarity(q, t) < 0.65) continue;
+        tried++;
+        try { pushItem(await wikiSummary('en', t)); } catch (e) { /* 무시 */ }
+      }
+    }
     return out;
   }
 
@@ -674,6 +843,7 @@
           hit.name = k.title.replace(/\s*\(.*\)$/, '');
         }
         if (k.direct && qNorm && qNorm !== hit.name.toLowerCase() && qNorm !== kTitleLow && !hit.alias) hit.alias = String(q).trim();
+        if (k.via && !hit.via) hit.via = k.via;
         if (hit.src.indexOf('한국어 위키백과') < 0) hit.src.push('한국어 위키백과');
         usedKo.add(k.title);
       }
@@ -691,7 +861,7 @@
       if (/[과속목강문계]$|아과$|상과$|아목$/.test(k.title) && k.title.toLowerCase() !== ql) return;
       if ((k.extract || '').length < 25) return;
       const titleLow = k.title.toLowerCase();
-      if (!k.direct) {
+      if (!k.direct && !k.via) {
         const titleHit = qTokens.some((t) => titleLow.indexOf(t) >= 0);
         if (!titleHit) return;
       }
@@ -702,7 +872,7 @@
         extinct: cat === 'dino', obs: 0, rank: 'wiki', desc: k.extract, wikiTitle: k.title, koDesc: k.extract, koThumb: k.thumb,
         koUrl: k.url, wikiDesc: k.description || '', enDesc: '', enUrl: '', pbdb: null,
         era: cat === 'dino' ? '선사 생물 · 멸종' : '현대 · 현존', src: ['한국어 위키백과'],
-        alias: (k.direct && qNorm !== titleLow) ? String(q).trim() : '', direct: !!k.direct
+        alias: (k.direct && qNorm !== titleLow) ? String(q).trim() : '', direct: !!k.direct, via: k.via || ''
       };
       cands.push(c); extra++;
     });
@@ -777,6 +947,7 @@
       if (c.wikiTitle) s += 22;
       if (c.pbdb) s += 8;
       if (c.direct) s += 90;
+      if (c.via) s += 85;
       c.score = s;
     });
     cands.sort((a, b) => b.score - a.score || (b.obs || 0) - (a.obs || 0));
@@ -798,6 +969,7 @@
           if (!c.pbdb && prev.pbdb) c.pbdb = prev.pbdb;
           if (!c.alias && prev.alias) c.alias = prev.alias;
           if (prev.direct) c.direct = true;
+          if (!c.via && prev.via) c.via = prev.via;
           prev.src.forEach((x) => { if (c.src.indexOf(x) < 0) c.src.push(x); });
           const idx = dedup.indexOf(prev);
           if (idx >= 0) dedup[idx] = c;
@@ -807,6 +979,7 @@
           if (!prev.img && c.img) prev.img = c.img;
           if (!prev.alias && c.alias) prev.alias = c.alias;
           if (c.direct) prev.direct = true;
+          if (!prev.via && c.via) prev.via = c.via;
           if (prev.src.indexOf('한국어 위키백과') < 0) prev.src.push('한국어 위키백과');
         }
         continue;
@@ -827,7 +1000,7 @@
     const offlineNow = (typeof navigator !== 'undefined' && navigator.onLine === false);
     const cached = getSearchCache(query);
     if (cached && !(opts && opts.force)) {
-      cb(cached.cands, { done: true, cached: true, offline: offlineNow, counts: cached.counts || null });
+      cb(cached.cands, { done: true, cached: true, offline: offlineNow, counts: cached.counts || null, corrected: cached.corrected || null });
       // 하루 넘은 캐시는 온라인일 때 조용히 새로고침
       if (!offlineNow && Date.now() - (cached.t || 0) > 1000 * 60 * 60 * 24) {
         fetchLive(query, cb, { silent: true }).catch(() => {});
@@ -850,17 +1023,32 @@
       isKo ? Promise.resolve(null) : enSummary(query).catch(() => null)
     ]);
     const ko = koR.status === 'fulfilled' && Array.isArray(koR.value) ? koR.value : [];
-    const inat = inatR.status === 'fulfilled' && Array.isArray(inatR.value) ? inatR.value : [];
+    let inat = inatR.status === 'fulfilled' && Array.isArray(inatR.value) ? inatR.value : [];
     let pbdb = pbdbR.status === 'fulfilled' && Array.isArray(pbdbR.value) ? pbdbR.value : [];
-    let en = enR.status === 'fulfilled' ? enR.value : null;
-    const src = { ko, inat, pbdb, en };
+    const en = enR.status === 'fulfilled' ? enR.value : null;
+
+    // 오타·비슷한 이름으로 찾았으면 교정된 문서 기준으로 다시 조회하고, 원래 오타 검색에서 나온 엉뚱한 결과는 버립니다.
+    let koList = ko;
+    const corrKo = ko.find((k) => k.via);
+    let correction = null;
+    let correctedLookup = false;
+    if (corrKo) {
+      correction = { from: String(query).trim(), to: corrKo.title };
+      koList = ko.filter((k) => k.via);
+      const hint = (corrKo.sci && !hasKo(corrKo.sci)) ? corrKo.sci : corrKo.title;
+      const [inatC, pbdbC] = await Promise.allSettled([inatSearch(hint).catch(() => []), pbdbSearch(hint).catch(() => [])]);
+      inat = (inatC.status === 'fulfilled' && Array.isArray(inatC.value)) ? inatC.value : [];
+      pbdb = (pbdbC.status === 'fulfilled' && Array.isArray(pbdbC.value)) ? pbdbC.value : [];
+      correctedLookup = true;
+    }
+    const src = { ko: koList, inat, pbdb, en };
     let cands = mergeCandidates(src, query);
-    if (!opts.silent) cb(cands, { done: false });
+    if (!opts.silent) cb(cands, { done: false, corrected: correction });
 
     // 2차 보강: 한국어 문서에서 학명·영문 속명을 뽑아 iNaturalist · PBDB 재조회
-    const bestKo = ko.find((k) => k.sci || k.enName || /^[A-Z][a-z]{3,}$/.test(k.title || '')) || null;
-    const koLooksDino = ko.some((k) => inferCat((k.extract || '') + ' ' + (k.title || '')) === 'dino');
-    if (isKo && bestKo && (!inat.length || (koLooksDino && !pbdb.length))) {
+    const bestKo = koList.find((k) => k.sci || k.enName || /^[A-Z][a-z]{3,}$/.test(k.title || '')) || null;
+    const koLooksDino = koList.some((k) => inferCat((k.extract || '') + ' ' + (k.title || '')) === 'dino');
+    if (!correctedLookup && isKo && bestKo && (!inat.length || (koLooksDino && !pbdb.length))) {
       let hint = '', reliable = false;
       if (bestKo.sci && !hasKo(bestKo.sci)) { hint = bestKo.sci; reliable = true; }
       else if (bestKo.enName && !hasKo(bestKo.enName)) {
@@ -882,17 +1070,33 @@
     if (!isKo && !src.pbdb.length && query.split(/\s+/).length >= 2) {
       try { const pbdb2 = await pbdbSearch(query); if (pbdb2.length) { src.pbdb = pbdb2; cands = mergeCandidates(src, query); } } catch (e) { /* 무시 */ }
     }
-    // 영문 검색 폴백: 정확한 문서 제목이 아니면 영어 위키 검색 상위 문서 시도
+    // 영문 검색 폴백: 정확한 문서 제목이 아니면 흔한 철자 교정 → 영어 위키 검색 상위 문서 시도
     if (!cands.length && !isKo) {
       if (!src.en) { try { src.en = await enSummary(query); } catch (e) { /* 무시 */ } }
       if (src.en) cands = mergeCandidates(src, query);
+      if (!cands.length) {
+        for (const v of spellingVariants(query)) {
+          try {
+            const s = await enSummary(v);
+            if (s) {
+              src.en = s;
+              const c2 = mergeCandidates(src, query);
+              if (c2.length) { cands = c2; if (!correction) correction = { from: String(query).trim(), to: s.title }; break; }
+            }
+          } catch (e) { /* 무시 */ }
+        }
+      }
       if (!cands.length) {
         try {
           const list = await enSearch(query, 4);
           for (const item of list) {
             src.en = item;
             const c2 = mergeCandidates(src, query);
-            if (c2.length) { cands = c2; break; }
+            if (c2.length) {
+              cands = c2;
+              if (!correction && jamoSimilarity(query, item.title) >= 0.65 && normQuery(query) !== String(item.title).toLowerCase()) correction = { from: String(query).trim(), to: item.title };
+              break;
+            }
           }
         } catch (e) { /* 무시 */ }
       }
@@ -902,8 +1106,8 @@
       if (!opts.silent) cb([], { done: true, offline: true, counts });
       return [];
     }
-    if (cands.length) setSearchCache(query, cands, counts);
-    if (!opts.silent) cb(cands, { done: true, counts });
+    if (cands.length) setSearchCache(query, cands, counts, correction);
+    if (!opts.silent) cb(cands, { done: true, counts, corrected: correction });
     return cands;
   }
 
@@ -1348,6 +1552,7 @@
   window.BIODEX_LIVE = {
     searchLive, buildLiveDetail, translateBlock, parseSize, parseWeight, parseDiet, parseHabitat, sizeCompare, pbdbEra,
     extractSci, extractEnName, extractEra, cleanExtract, cleanPlain, largePhoto, wikiThumb, commonsPhoto, gbifMatch, isBioWiki,
+    jamoSimilarity, normalizeKoSpelling, spellingVariants, chosungOf, decomposeJamo,
     GLOSSARY, STAGES
   };
 })();

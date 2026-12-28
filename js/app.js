@@ -210,9 +210,78 @@
   }
 
   /* ───── 실시간 검색 화면 ───── */
-  function localSearch(q) {
+  // 자주 쓰는 다른 이름·아이 말투 (내장 71종 유사 검색용) — 태그에 이미 있는 말은 빼고
+  const FUZZY_ALIASES = {
+    trex: ['티라노', '티렉스', '렉스'],
+    velociraptor: ['벨로시랩터', '랩터'],
+    triceratops: ['케라톱스'],
+    greenturtle: ['거북이', '바다거북'],
+    stagbeetle: ['사슴'],
+    eagle: ['독수리'],
+    owl: ['부엉이', '올빼미'],
+    bluewhale: ['흰수염고래', '흰긴수염고래'],
+    narwhal: ['나르왈'],
+    tarantula: ['타란튤라'],
+    kabuto: ['장수풍뎅'],
+    monarch: ['모나크'],
+    greatwhite: ['백상어'],
+    manta: ['만타'],
+    firefly: ['반딧불'],
+    orbweaver: ['거미'],
+    honeybee: ['꿀벌'],
+    cricket: ['귀뚜라미']
+  };
+  const FUZZY_MIN = 0.80;
+  const fuzzyTermCache = new Map();
+  function fuzzyTerms(s) {
+    if (fuzzyTermCache.has(s.id)) return fuzzyTermCache.get(s.id);
+    const out = [{ t: s.ko, w: 1.0 }, { t: s.en, w: 0.92 }, { t: s.sci, w: 0.9 }];
+    String(s.tags || '').split(/\s+/).forEach((w) => {
+      if (!w) return;
+      if (/^[가-힣]{2,}$/.test(w) || /^[a-zA-Z]{4,}$/.test(w)) out.push({ t: w, w: 0.95 });
+    });
+    (FUZZY_ALIASES[s.id] || []).forEach((w) => out.push({ t: w, w: 1.0 }));
+    fuzzyTermCache.set(s.id, out);
+    return out;
+  }
+  // 오타·초성·흔들린 철자도 자모 유사도로 내장 71종에서 찾아 줍니다
+  function fuzzyLocalSearch(q) {
+    const compact = String(q || '').trim().replace(/\s+/g, '');
+    if (!compact) return [];
+    const jamoOnly = /^[ㄱ-ㅎ]+$/.test(compact);
+    if (jamoOnly) { if (compact.length < 2) return []; }
+    else {
+      const koCount = (compact.match(/[가-힣]/g) || []).length;
+      if (koCount === 1) return [];
+      if (koCount === 0 && compact.length < 3) return [];
+    }
+    const scored = [];
+    SPECIES.forEach((s) => {
+      let best = 0;
+      if (jamoOnly) {
+        const cs = L.chosungOf(s.ko);
+        if (!cs) return;
+        if (cs === compact) best = 1.2;
+        else if (cs.indexOf(compact) === 0) best = 0.95;
+        else if (compact.indexOf(cs) === 0) best = 0.85;
+        else best = L.jamoSimilarity(compact, cs) * 0.85;
+      } else {
+        const terms = fuzzyTerms(s);
+        for (let i = 0; i < terms.length; i++) {
+          const sc = L.jamoSimilarity(compact, terms[i].t) * terms[i].w;
+          if (sc > best) best = sc;
+        }
+      }
+      if (best >= FUZZY_MIN) scored.push({ s, score: best });
+    });
+    if (!scored.length) return [];
+    scored.sort((a, b) => b.score - a.score || (b.s.pop || 0) - (a.s.pop || 0));
+    const cut = Math.max(FUZZY_MIN, scored[0].score * 0.92);
+    return scored.filter((x) => x.score >= cut).slice(0, 4).map((x) => x.s);
+  }
+  function localSearchDetailed(q) {
     const ql = q.trim().toLowerCase();
-    if (!ql) return [];
+    if (!ql) return { list: [], fuzzy: false };
     const tokens = ql.split(/\s+/).filter(Boolean);
     const out = [];
     SPECIES.forEach((s) => {
@@ -229,12 +298,21 @@
       score += Math.min(12, (s.pop || 0) / 10);
       out.push({ s, score });
     });
-    return out.sort((a, b) => b.score - a.score).map((x) => x.s);
+    if (out.length) return { list: out.sort((a, b) => b.score - a.score).map((x) => x.s), fuzzy: false };
+    const fz = fuzzyLocalSearch(q);
+    return { list: fz, fuzzy: fz.length > 0 };
+  }
+
+  function hasBatchim(s) {
+    const c = String(s || '').slice(-1);
+    const code = c.charCodeAt(0);
+    return code >= 0xAC00 && code <= 0xD7A3 && (code - 0xAC00) % 28 !== 0;
   }
 
   function renderSearch() {
     const q = state.query;
-    const local = localSearch(q);
+    const localRes = localSearchDetailed(q);
+    const local = localRes.list;
     const cands = state.liveResults;
     const status = state.liveStatus;
     const meta = state.liveMeta || {};
@@ -253,6 +331,14 @@
         <h2>‘<b>${esc(q)}</b>’ 탐색 결과</h2>
         <p>${countText}</p>
       </div>`;
+    if (localRes.fuzzy && local.length) {
+      const names = local.slice(0, 3).map((s) => s.ko).join(' · ');
+      html += `<div class="fuzzy-hint"><span class="fh-ico">🔎</span><span>비슷한 이름으로 찾았어요 · <b>${esc(names)}</b></span></div>`;
+    }
+    if (meta.corrected && meta.corrected.to && meta.corrected.from !== meta.corrected.to) {
+      const from = String(meta.corrected.from), to = String(meta.corrected.to);
+      html += `<div class="fuzzy-hint"><span class="fh-ico">✏️</span><span>‘<b>${esc(from)}</b>’${hasBatchim(from) ? '은' : '는'} ‘<b>${esc(to)}</b>’${hasBatchim(to) ? '으로' : '로'} 고쳐서 찾았어요</span></div>`;
+    }
     if (offlineNow) {
       html += `<div class="offline-banner" style="margin-top:8px"><span class="em">📡</span><span>오프라인 상태예요. 내장 도감 ${SPECIES.length}종${cands && cands.length ? `과 저장해 둔 백과 카드 ${cands.length}종을` : '만'} 볼 수 있어요.</span></div>`;
     }
@@ -679,10 +765,12 @@
     state.liveResults = null; state.liveMeta = null; state.liveStatus = 'idle';
     saveState(); renderApp(); scrollTop();
     // 먼저 내장 71종에서 찾는다. 없거나 이름이 정확히 같지 않으면 바로 실시간 백과로 이어서 찾는다.
-    const local = localSearch(query);
+    // (내장 71종에서 오타·유사 이름으로 찾은 경우는 그 결과를 보여 주고 실시간은 ‘백과에서 더 찾기’로 이어 간다)
+    const res = localSearchDetailed(query);
+    const local = res.list;
     const ql = query.toLowerCase();
     const exactLocal = local.some((s) => s.ko.toLowerCase() === ql || s.en.toLowerCase() === ql || s.sci.toLowerCase() === ql);
-    if (!local.length || !exactLocal) startLiveSearch(query, false);
+    if (!(res.fuzzy && local.length) && (!local.length || !exactLocal)) startLiveSearch(query, false);
   }
 
   function renderApp(resetScroll) {

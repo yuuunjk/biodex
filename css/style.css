@@ -171,6 +171,9 @@ a{color:inherit}
 .search-head h2{font-size:clamp(22px,2.4vw,30px);font-weight:700;letter-spacing:-.5px;color:#fbf6e7;margin-top:4px;overflow-wrap:anywhere}
 .search-head h2 b{color:var(--amber-hi)}
 .search-head p{font-size:13px;color:var(--mut)}
+.fuzzy-hint{display:flex;align-items:center;gap:7px;margin-top:8px;padding:8px 12px;border-radius:12px;background:rgba(233,180,92,.075);border:1px solid rgba(233,180,92,.2);font-size:12.5px;line-height:1.45;color:#e6d6b4;overflow-wrap:anywhere}
+.fuzzy-hint .fh-ico{font-size:13px;line-height:1;flex:none}
+.fuzzy-hint b{color:#f7d48e;font-weight:700}
 .live-status{display:flex;align-items:center;gap:9px;font-size:13px;color:#b9cbc4;margin-top:8px;background:rgba(90,170,200,.07);border:1px solid rgba(120,190,215,.18);padding:10px 13px;border-radius:13px}
 .spinner{width:16px;height:16px;border-radius:50%;border:2px solid rgba(233,180,92,.28);border-top-color:var(--amber);animation:spin .8s linear infinite;flex:none}
 @keyframes spin{to{transform:rotate(360deg)}}
