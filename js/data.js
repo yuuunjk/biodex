@@ -1,6 +1,6 @@
 /* 탐험도감 · 내장 도감 데이터 (동물 28 · 곤충 21 · 공룡 22 = 71종) */
 window.BIODEX_DATA = {
-  version: '1.0.0',
+  version: '1.1.0',
   iucn: {
     LC: { code: 'LC', label: '관심대상', full: 'IUCN 관심대상 (LC)', tone: 'lc' },
     NT: { code: 'NT', label: '준취약', full: 'IUCN 준취약 (NT)', tone: 'nt' },

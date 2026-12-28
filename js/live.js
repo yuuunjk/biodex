@@ -1,6 +1,7 @@
-/* 탐험도감 · 실시간 다중 소스 검색 + 한국어 번역 + 생물 상세 조립
-   소스: 한국어 위키백과 Action API · iNaturalist Taxa API · Paleobiology Database(PBDB) · 영어 위키백과 REST
-   번역: 내장 생물학·분류학 한국어 사전 + MyMemory 무료 번역(키 불필요), 실패 시 원문 + 용어 요약 */
+/* 탐험도감 v1.1.0 · 실시간 백과 검색 + 한국어 번역 + 생물 상세 조립
+   소스: 한국어 위키백과(REST summary · 검색 API) · 영어 위키백과 폴백 · iNaturalist Taxa API · Paleobiology Database(PBDB) · Wikimedia Commons 사진 · GBIF 분류
+   번역: 내장 생물학·분류학 한국어 사전 + MyMemory 무료 번역(키 불필요), 실패 시 원문 + 용어 요약
+   캐시: localStorage(biodex_wiki_search_v1 · biodex_wiki_detail_v1) — 재검색 즉시 표시, 오프라인 안내 */
 (function () {
   'use strict';
 
@@ -116,6 +117,7 @@
   const KO_RE = /[가-힣]/;
   const hasKo = (s) => KO_RE.test(s || '');
   const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const normQuery = (q) => String(q || '').trim().toLowerCase().replace(/\s+/g, ' ');
 
   function decodeEnt(s) {
     return String(s || '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&#x27;/g, "'").replace(/&nbsp;/g, ' ');
@@ -123,8 +125,14 @@
   function stripHTML(s) {
     return decodeEnt(String(s || '').replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
   }
+  // 문서 전체 본문(문단 제목만 빼고 뒤 내용은 살림) — 크기·무게·식성 추출용
+  function cleanPlain(s) {
+    let t = stripHTML(s).replace(/\[\d+\]/g, '').replace(/\[\s*[a-z]\s*\]/gi, '').replace(/\(\s*\)/g, '');
+    t = t.replace(/==+\s*[^=]{1,60}?\s*==+/g, ' ');
+    return t.replace(/\s+([.,])/g, '$1').replace(/\s+/g, ' ').trim();
+  }
   function cleanExtract(s) {
-    let t = stripHTML(s).replace(/\[\d+\]/g, '').replace(/\(\s*\)/g, '').replace(/\s+([.,])/g, '$1').trim();
+    let t = stripHTML(s).replace(/\[\d+\]/g, '').replace(/\[\s*[a-z]\s*\]/gi, '').replace(/\(\s*\)/g, '').replace(/\s+([.,])/g, '$1').trim();
     // 위키 문단 제목(== … ==)부터 뒤는 소개글에서 잘라 낸다
     t = t.replace(/\s*==+\s*[^=]{1,40}?\s*==+[\s\S]*$/, '').trim();
     return t;
@@ -134,9 +142,25 @@
     for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) >>> 0;
     return h.toString(36);
   }
+  // "1,234.5" / "1,3" 구분해 숫자로 (천 단위 쉼표와 소수점 쉼표 모두 대응)
+  function toNum(s) {
+    let x = String(s == null ? '' : s).trim();
+    if (/^\d{1,3}(,\d{3})+(\.\d+)?$/.test(x)) x = x.replace(/,/g, '');
+    else x = x.replace(',', '.');
+    const n = parseFloat(x);
+    return isFinite(n) ? n : NaN;
+  }
   function largePhoto(url) {
     if (!url) return '';
     return url.replace(/\/medium\.(jpe?g|png|webp)$/i, '/large.$1').replace(/\/square\.(jpe?g|png|webp)$/i, '/large.$1');
+  }
+  // 위키백과 썸네일(330px 등)을 960px 고화질로 올리고 추적 쿼리를 뗀다
+  function wikiThumb(url, width) {
+    width = width || 960;
+    if (!url) return '';
+    let u = String(url).split('?')[0];
+    if (/\/\d+px-/.test(u)) u = u.replace(/\/\d+px-/, '/' + width + 'px-');
+    return u;
   }
 
   async function fetchJSON(url, timeout = 9000) {
@@ -242,21 +266,221 @@
     }
   }
 
+  /* ───── 로컬 캐시 (localStorage) — 한 번 찾은 백과 카드·상세를 즉시 다시 보여 준다 ───── */
+  const CACHE_SEARCH_KEY = 'biodex_wiki_search_v1';
+  const CACHE_DETAIL_KEY = 'biodex_wiki_detail_v1';
+  const CACHE_TTL = 1000 * 60 * 60 * 24 * 30;
+  const CACHE_SEARCH_MAX = 60;
+  const CACHE_DETAIL_MAX = 50;
+
+  function readCache(key) {
+    try { const o = JSON.parse(localStorage.getItem(key) || '{}'); return o && typeof o === 'object' ? o : {}; } catch (e) { return {}; }
+  }
+  function writeCache(key, obj) {
+    try { localStorage.setItem(key, JSON.stringify(obj)); } catch (e) { /* 저장 공간 부족해도 검색은 계속 */ }
+  }
+  function pruneCache(obj, max) {
+    const ks = Object.keys(obj);
+    if (ks.length <= max) return;
+    ks.sort((a, b) => (obj[a].t || 0) - (obj[b].t || 0));
+    ks.slice(0, ks.length - max).forEach((k) => delete obj[k]);
+  }
+  function getSearchCache(q) {
+    const all = readCache(CACHE_SEARCH_KEY);
+    const hit = all[normQuery(q)];
+    if (hit && Array.isArray(hit.cands) && Date.now() - (hit.t || 0) < CACHE_TTL) return hit;
+    return null;
+  }
+  function setSearchCache(q, cands, counts) {
+    if (!cands || !cands.length) return;
+    const all = readCache(CACHE_SEARCH_KEY);
+    all[normQuery(q)] = { t: Date.now(), cands: cands.slice(0, 12), counts: counts || null };
+    pruneCache(all, CACHE_SEARCH_MAX);
+    writeCache(CACHE_SEARCH_KEY, all);
+  }
+  function slimDetail(detail) {
+    const s = Object.assign({}, detail);
+    delete s.inat; delete s.pbdb; delete s.sources; delete s.src; delete s.loading; delete s.rawExtract;
+    return s;
+  }
+  function getDetailCache(key) {
+    if (!key) return null;
+    const all = readCache(CACHE_DETAIL_KEY);
+    const hit = all[key];
+    if (hit && hit.data && Date.now() - (hit.t || 0) < CACHE_TTL) return hit.data;
+    return null;
+  }
+  function setDetailCache(key, detail) {
+    if (!key || !detail) return;
+    const all = readCache(CACHE_DETAIL_KEY);
+    all[key] = { t: Date.now(), data: slimDetail(detail) };
+    pruneCache(all, CACHE_DETAIL_MAX);
+    writeCache(CACHE_DETAIL_KEY, all);
+  }
+  function updateSearchCacheCandidate(key, detail) {
+    if (!key || !detail) return;
+    const all = readCache(CACHE_SEARCH_KEY);
+    let changed = false;
+    Object.keys(all).forEach((q) => {
+      const entry = all[q];
+      if (!entry || !Array.isArray(entry.cands)) return;
+      entry.cands.forEach((c) => {
+        if (c.key !== key) return;
+        if (detail.name) c.name = detail.name;
+        if (detail.sci) c.sci = detail.sci;
+        if (detail.img) c.img = detail.img;
+        if (detail.summary || detail.desc) c.desc = detail.summary || detail.desc;
+        if (detail.sizeText) { c.sizeText = detail.sizeText; c.sizeM = detail.sizeM || c.sizeM || null; c.sizeLabel = detail.sizeLabel || c.sizeLabel || ''; }
+        if (detail.era) c.era = detail.era;
+        if (detail.cat) c.cat = detail.cat;
+        if (detail.grp) c.grp = detail.grp;
+        if (detail.sourceList) c.sourceList = detail.sourceList;
+        if (detail.alias) c.alias = detail.alias;
+        if (detail.credit) c.credit = detail.credit;
+        changed = true;
+      });
+    });
+    if (changed) writeCache(CACHE_SEARCH_KEY, all);
+  }
+
   /* ───── 소스별 검색 ───── */
   const ALLOWED_ICONIC = new Set(Object.keys(ICONIC));
+  const NON_BIO_TITLE = /(국립공원|공원|슈즈|신발|음반|앨범|노래|가수|밴드|영화|드라마|소설|만화|애니|게임|회사|기업|브랜드|대학교|학교|축제|도시|마을|공항|박물관|미술관|전투|전쟁|사건|대통령|정치|언어|문자|수학|물리|화학|컴퓨터|소프트웨어|인터넷|웹툰|캐릭터|자동차|전투기|항공기|스텔스|시인|배우|축구|야구|농구|동음이의|목록|분류:|프로젝트:)/;
+  const NON_BIO_HEAD = /(영화|드라마|소설|만화|애니메이션|음반|앨범|노래|가수|밴드|텔레비전|방송|게임|회사|기업|브랜드|상품|국립공원|공원|학교|대학교|축제|전투기|항공기|자동차|무기|선거|정치인|배우|코미디언|유튜버|웹툰|캐릭터|스텔스)/;
+  const BIO_HINT = /(학명|아종|속|과|목|강|문|계|동물|식물|곤충|조류|어류|포유|파충|양서|연체|절지|거미|갑각|공룡|익룡|수장룡|화석|멸종|생물|균|버섯|류|서식|산란|먹이|사냥|날개|다리|몸길이|몸무게|체장|번식|포식|초식|육식|잡식|야행성|회유|철새|군집|무리|거북|고래|벌|나비|새|물고기|상어|고양이|개|곰|여우|늑대|원숭이|사슴|말|소|양|돼지|쥐|박쥐|개구리|뱀|도마뱀|악어|문어|오징어|게|조개|달팽이|해파리|산호|지렁이|나무|꽃|풀|이끼)/;
 
-  async function koWikiSearch(q, limit = 6) {
+  function isBioWiki(title, extract, desc) {
+    const t = String(title || '').trim();
+    const e = String(extract || '');
+    const d = String(desc || '');
+    if (!t) return false;
+    if (NON_BIO_TITLE.test(t)) return false;
+    const head = (d + ' ' + e).slice(0, 220);
+    if (NON_BIO_HEAD.test(head)) return false;
+    if (BIO_HINT.test(d + ' ' + t)) return true;
+    return BIO_HINT.test(e.slice(0, 420));
+  }
+
+  async function wikiSummary(lang, title) {
+    if (!title) return null;
+    const url = 'https://' + lang + '.wikipedia.org/api/rest_v1/page/summary/' + encodeURIComponent(title) + '?redirect=true';
+    const d = await fetchJSON(url, 7500);
+    if (!d || d.type === 'disambiguation' || !d.extract) return null;
+    const rawThumb = (d.thumbnail && d.thumbnail.source) || (d.originalimage && d.originalimage.source) || '';
+    return {
+      title: d.title || title,
+      extract: cleanExtract(d.extract),
+      rawExtract: cleanPlain(d.extract),
+      thumb: wikiThumb(rawThumb, 960),
+      description: d.description || '',
+      url: (d.content_urls && d.content_urls.desktop && d.content_urls.desktop.page) || ('https://' + lang + '.wikipedia.org/wiki/' + encodeURIComponent(d.title || title)),
+      lang: lang
+    };
+  }
+
+  async function wikiFull(lang, title) {
+    if (!title) return null;
     const params = new URLSearchParams({
-      action: 'query', format: 'json', formatversion: '2', origin: '*', generator: 'search', gsrsearch: q,
-      gsrlimit: String(limit), gsrnamespace: '0', prop: 'extracts|pageimages|info', exintro: '1', explaintext: '1',
-      exsentences: '3', piprop: 'thumbnail', pithumbsize: '960', inprop: 'url'
+      action: 'query', format: 'json', formatversion: '2', origin: '*', titles: title,
+      prop: 'extracts', explaintext: '1', redirects: '1'
     });
-    const d = await fetchJSON('https://ko.wikipedia.org/w/api.php?' + params.toString(), 9000);
-    const pages = (d && d.query && d.query.pages) || [];
-    return pages.slice().sort((a, b) => (a.index || 99) - (b.index || 99)).map((p) => {
-      const extract = cleanExtract(p.extract || '');
-      return { title: p.title, extract, thumb: (p.thumbnail && p.thumbnail.source) || '', url: p.fullurl || ('https://ko.wikipedia.org/wiki/' + encodeURIComponent(p.title)), sci: extractSci(extract), enName: extractEnName(extract) };
+    const d = await fetchJSON('https://' + lang + '.wikipedia.org/w/api.php?' + params.toString(), 9500);
+    const p = d && d.query && d.query.pages && d.query.pages[0];
+    if (!p || !p.extract) return null;
+    return { title: p.title || title, intro: cleanExtract(p.extract), full: cleanPlain(p.extract) };
+  }
+
+  function wikiItem(s, direct) {
+    return {
+      title: s.title, extract: s.extract || '', thumb: s.thumb || '', description: s.description || '', url: s.url || '',
+      sci: extractSci(s.extract || ''), enName: extractEnName(s.extract || ''), direct: !!direct, lang: s.lang || 'ko'
+    };
+  }
+
+  // 한국어 위키백과: 검색어 직접 문서(REST summary, 넘겨주기 해결) → list=search → 상위 문서 REST summary
+  async function koWikiSearch(q, limit = 8) {
+    const out = [];
+    const seen = new Set();
+    const qLow = String(q || '').trim().toLowerCase();
+    if (hasKo(q)) {
+      try {
+        const s = await wikiSummary('ko', q);
+        if (s && isBioWiki(s.title, s.extract, s.description)) {
+          out.push(wikiItem(s, true));
+          seen.add(s.title);
+        }
+      } catch (e) { /* 직접 문서 없음 */ }
+    }
+    let titles = [];
+    try {
+      const params = new URLSearchParams({
+        action: 'query', format: 'json', formatversion: '2', origin: '*', list: 'search',
+        srsearch: q, srlimit: String(limit), srnamespace: '0'
+      });
+      const d = await fetchJSON('https://ko.wikipedia.org/w/api.php?' + params.toString(), 8000);
+      titles = ((d && d.query && d.query.search) || []).map((x) => x.title);
+    } catch (e) { titles = []; }
+    const toFetch = titles.filter((t) => !seen.has(t)).slice(0, 4);
+    const settled = await Promise.allSettled(toFetch.map((t) => wikiSummary('ko', t)));
+    settled.forEach((r, i) => {
+      if (r.status !== 'fulfilled' || !r.value) return;
+      const s = r.value;
+      if (seen.has(s.title)) return;
+      if (!isBioWiki(s.title, s.extract, s.description)) return;
+      seen.add(s.title);
+      out.push(wikiItem(s, s.title.toLowerCase() === qLow));
     });
+    // REST가 막혔거나 결과가 너무 적으면 Action API 검색 추출로 보강
+    if (out.length < 2) {
+      try {
+        const params = new URLSearchParams({
+          action: 'query', format: 'json', formatversion: '2', origin: '*', generator: 'search', gsrsearch: q,
+          gsrlimit: String(limit), gsrnamespace: '0', prop: 'extracts|pageimages|info', exintro: '1', explaintext: '1',
+          exsentences: '3', piprop: 'thumbnail', pithumbsize: '960', inprop: 'url'
+        });
+        const d = await fetchJSON('https://ko.wikipedia.org/w/api.php?' + params.toString(), 8500);
+        const pages = ((d && d.query && d.query.pages) || []).slice().sort((a, b) => (a.index || 99) - (b.index || 99));
+        pages.forEach((p) => {
+          if (seen.has(p.title) || out.length >= limit) return;
+          const extract = cleanExtract(p.extract || '');
+          if (!isBioWiki(p.title, extract, '')) return;
+          seen.add(p.title);
+          out.push(wikiItem({
+            title: p.title, extract, thumb: wikiThumb((p.thumbnail && p.thumbnail.source) || '', 960),
+            description: '', url: p.fullurl || ('https://ko.wikipedia.org/wiki/' + encodeURIComponent(p.title)), lang: 'ko'
+          }, p.title.toLowerCase() === qLow));
+        });
+      } catch (e) { /* 무시 */ }
+    }
+    return out;
+  }
+
+  async function enSummary(title) {
+    if (!title || hasKo(title)) return null;
+    try {
+      const s = await wikiSummary('en', title);
+      if (!s) return null;
+      return { title: s.title, extract: s.extract, rawExtract: s.rawExtract, thumb: s.thumb, url: s.url, desc: s.description };
+    } catch (e) { return null; }
+  }
+
+  // 영어 위키백과 검색 폴백: 정확한 문서 제목이 아닐 때 검색 상위 문서를 REST 요약으로
+  async function enSearch(q, limit = 4) {
+    const out = [];
+    const titles = [];
+    try {
+      const params = new URLSearchParams({ action: 'query', format: 'json', formatversion: '2', origin: '*', list: 'search', srsearch: q, srlimit: String(limit), srnamespace: '0' });
+      const d = await fetchJSON('https://en.wikipedia.org/w/api.php?' + params.toString(), 8000);
+      ((d && d.query && d.query.search) || []).forEach((x) => titles.push(x.title));
+    } catch (e) { return out; }
+    const settled = await Promise.allSettled(titles.slice(0, 3).map((t) => wikiSummary('en', t)));
+    settled.forEach((r) => {
+      if (r.status !== 'fulfilled' || !r.value) return;
+      const s = r.value;
+      if (!isBioWiki(s.title, s.extract, s.description)) return;
+      out.push({ title: s.title, extract: s.extract, rawExtract: s.rawExtract, thumb: s.thumb, url: s.url, desc: s.description });
+    });
+    return out;
   }
 
   function extractSci(text) {
@@ -267,8 +491,8 @@
     if (m) return m[1].trim();
     m = text.match(/\b([A-Z][a-z]{2,} [a-z]{3,})\b/);
     if (m) return m[1].trim();
-    // 속명만 있는 경우 (예: 스피노사우루스(Spinosaurus)) → 영문 재조회에 사용
-    m = text.match(/\(\s*([A-Z][a-z]{3,})\s*\)/);
+    // 속명만 있는 경우 (예: 벨로키랍토르(영어: Velociraptor)) → 영문 재조회·PBDB에 사용
+    m = text.match(/\(\s*(?:영어\s*[:：]?\s*)?([A-Z][a-z]{3,})\s*\)/);
     return m ? m[1].trim() : '';
   }
   function extractEnName(text) {
@@ -278,6 +502,7 @@
   }
 
   async function inatSearch(q, limit = 8) {
+    if (!q) return [];
     const base = 'https://api.inaturalist.org/v1/taxa?';
     const mk = (extra) => base + new URLSearchParams(Object.assign({ q, locale: 'ko', per_page: String(limit) }, extra)).toString();
     const [a, b] = await Promise.allSettled([fetchJSON(mk({ rank: 'species' }), 8500), fetchJSON(mk({}), 8500)]);
@@ -297,20 +522,39 @@
     return (d && d.records) || [];
   }
 
-  async function enSummary(title) {
-    if (!title || hasKo(title)) return null;
-    const d = await fetchJSON('https://en.wikipedia.org/api/rest_v1/page/summary/' + encodeURIComponent(title) + '?redirect=true', 7000);
-    if (!d || d.type === 'disambiguation' || !d.extract) return null;
-    return {
-      title: d.title || title, extract: cleanExtract(d.extract),
-      thumb: (d.originalimage && d.originalimage.source && d.originalimage.source.split('?')[0]) || (d.thumbnail && d.thumbnail.source) || '',
-      url: (d.content_urls && d.content_urls.desktop && d.content_urls.desktop.page) || ('https://en.wikipedia.org/wiki/' + encodeURIComponent(title)),
-      desc: d.description || ''
-    };
+  async function gbifMatch(name) {
+    if (!name || hasKo(name)) return null;
+    try {
+      const d = await fetchJSON('https://api.gbif.org/v1/species/match?name=' + encodeURIComponent(name) + '&kingdom=Animalia', 6500);
+      if (d && d.usageKey && d.matchType === 'EXACT' && d.kingdom === 'Animalia') return d;
+    } catch (e) { /* 무시 */ }
+    return null;
+  }
+
+  async function commonsPhoto(q) {
+    if (!q) return '';
+    try {
+      const params = new URLSearchParams({
+        action: 'query', format: 'json', formatversion: '2', origin: '*', generator: 'search',
+        gsrsearch: 'filetype:bitmap ' + q, gsrnamespace: '6', gsrlimit: '4', prop: 'imageinfo', iiprop: 'url|size', iiurlwidth: '960'
+      });
+      const d = await fetchJSON('https://commons.wikimedia.org/w/api.php?' + params.toString(), 7000);
+      const pages = (d && d.query && d.query.pages) || [];
+      for (const p of pages) {
+        const ii = p.imageinfo && p.imageinfo[0];
+        const url = ii && (ii.thumburl || ii.url);
+        const title = p.title || '';
+        if (!url) continue;
+        if (!/\.(jpe?g|png|webp)/i.test(url.split('?')[0])) continue;
+        if (/icon|logo|map|range|distribution|chart|diagram|skeleton/i.test(title)) continue;
+        return wikiThumb(url, 960);
+      }
+    } catch (e) { /* Commons 검색이 바쁠 때는 사진 없이 */ }
+    return '';
   }
 
   /* ───── 분류·시대 추론 ───── */
-  function grpFromIconic(name, q) {
+  function grpFromIconic(name) {
     if (ICONIC[name]) return ICONIC[name];
     return ['animal', '동물'];
   }
@@ -320,24 +564,45 @@
     if (/곤충|나비|벌목|개미|딱정벌레|사마귀|잠자리|메뚜기|귀뚜라미|파리|모기|매미|거미|전갈|절지동물|insect|butterfl|beetle|mantis|dragonfl|spider|scorpion|arthropod|cricket|mosquito|housefly|honey ?bee|ant\b|cicada/i.test(t)) return 'insect';
     return 'animal';
   }
+  function inferGrpFromClade(cll) {
+    return ({ Reptilia: '파충강', Mammalia: '포유류', Aves: '조강', Insecta: '곤충', Actinopterygii: '조기강' })[cll] || '선사 생물';
+  }
   function pbdbEra(rec) {
     if (!rec) return '';
-    const a = STAGES[rec.tei] || null;
-    const b = STAGES[rec.tli] || null;
+    const iv = (name) => {
+      if (!name) return null;
+      if (STAGES[name]) return STAGES[name];
+      if (GLOSSARY[name]) return [GLOSSARY[name], GLOSSARY[name]];
+      return null;
+    };
+    const a = iv(rec.tei), b = iv(rec.tli);
     if (!a && !b) return '';
     if (a && b) {
-      if (rec.tei === rec.tli) return a[1] + ' (' + a[0] + ')';
-      const pa = a[1].split(' ')[0], pb = b[1].split(' ')[0];
-      const period = pa === pb ? (a[1] === b[1] ? a[1] : pa) : pa + '~' + pb;
+      if (a[0] === b[0]) return a[1];
+      const period = a[1] === b[1] ? a[1] : a[1].split(' ')[0] + '~' + b[1].split(' ')[0];
       return period + ' (' + a[0] + ' ~ ' + b[0] + ')';
     }
     const x = a || b;
-    return x[1] + ' (' + x[0] + ')';
+    return x[1] === x[0] ? x[1] : x[1] + ' (' + x[0] + ')';
+  }
+  function extractEra(text) {
+    if (!text) return '';
+    const t = String(text);
+    const ko = t.match(/(백악기|쥐라기|삼첩기|페름기|석탄기|데본기|실루리아기|오르도비스기|캄브리아기|고제3기|신제3기|제4기)\s*(전기|중기|후기)?/);
+    if (ko) return ko[1] + (ko[2] ? ' ' + ko[2] : '');
+    const en = t.match(/\b(Late|Early|Middle)\s+(Cretaceous|Jurassic|Triassic|Permian|Carboniferous|Devonian|Silurian|Ordovician|Cambrian)\b/i);
+    if (en) {
+      const key = en[1][0].toUpperCase() + en[1].slice(1).toLowerCase() + ' ' + en[2][0].toUpperCase() + en[2].slice(1).toLowerCase();
+      return GLOSSARY[key] || en[0];
+    }
+    const c = t.match(/\b(Cretaceous|Jurassic|Triassic|Permian|Carboniferous|Devonian|Silurian|Ordovician|Cambrian)\b/);
+    return c ? (GLOSSARY[c[1]] || c[1]) : '';
   }
 
   /* ───── 후보 합치기 ───── */
   function mergeCandidates(src, q) {
-    const ql = q.trim().toLowerCase();
+    const ql = String(q || '').trim().toLowerCase();
+    const qNorm = normQuery(q);
     const inat = src.inat || [];
     const ko = src.ko || [];
     const pbdb = src.pbdb || [];
@@ -357,8 +622,8 @@
         enName: x.english_common_name || '', sci: x.name, grp: grp, cat: cat,
         img: largePhoto(photo.medium_url || photo.square_url || ''), iucn: (cs.status || '').toUpperCase() || null,
         extinct: !!x.extinct, obs: x.observations_count || 0, rank: x.rank,
-        desc: '', wikiTitle: '', koDesc: '', koThumb: '', koUrl: '', enDesc: '', enUrl: '',
-        pbdb: null, era: x.extinct ? '선사 생물 · 멸종' : '현대 · 현존', src: ['iNaturalist']
+        desc: '', wikiTitle: '', koDesc: '', koThumb: '', koUrl: '', wikiDesc: '', enDesc: '', enUrl: '',
+        pbdb: null, era: x.extinct ? '선사 생물 · 멸종' : '현대 · 현존', src: ['iNaturalist'], alias: ''
       };
       if (x.extinct) { c.cat = 'dino'; c.grp = c.grp === '동물' ? '선사 생물' : c.grp; }
       cands.push(c);
@@ -373,12 +638,15 @@
       return w(a) - w(b);
     });
     const genusUsed = new Set();
+
+    // 2) 한국어 위키백과 문서를 iNaturalist 후보에 연결
     ko.forEach((k) => {
+      if (!k || !k.title) return;
       if (/태풍|동음이의|목록|분류:|^[0-9]|\d+년|\d+월/.test(k.title)) return;
+      if (!isBioWiki(k.title, k.extract, k.description)) return;
       const kTitleLow = k.title.toLowerCase();
-      const kExtLow = k.extract.toLowerCase();
+      const kExtLow = (k.extract || '').toLowerCase();
       let hit = null, strong = false;
-      // ① 이름·학명(두 단어)이 제목 또는 본문에 정확히 있으면 강한 매칭
       for (const c of speciesFirst) {
         const names = [c.name, c.enName].filter(Boolean).map((s) => s.toLowerCase());
         const sciLow = (c.sci || '').toLowerCase();
@@ -386,7 +654,6 @@
         if (names.indexOf(kTitleLow) >= 0 || (sciLow && kTitleLow === sciLow)) { hit = c; strong = true; break; }
         if (binomial && hasWord(kExtLow, sciLow)) { hit = c; strong = true; break; }
       }
-      // ② 속명만 맞으면 같은 속에서 위백 문서가 아직 없는 종에만, 한 속에 한 문서만
       if (!hit) {
         for (const c of speciesFirst) {
           if (c.wikiTitle) continue;
@@ -397,6 +664,8 @@
       if (hit) {
         if (hit.wikiTitle && !strong) { usedKo.add(k.title); return; }
         hit.wikiTitle = k.title; hit.koDesc = k.extract; hit.koUrl = k.url; hit.koThumb = k.thumb;
+        if (k.extract && !hit.desc) hit.desc = k.extract;
+        if (k.description && !hit.wikiDesc) hit.wikiDesc = k.description;
         const g = (hit.sci || '').toLowerCase().split(' ')[0];
         if (g) genusUsed.add(g);
         if (!hit.img) hit.img = k.thumb;
@@ -404,30 +673,36 @@
           if (!hit.enName && !/^[A-Z][a-z]+ [a-z]{2,}$/.test(hit.name)) hit.enName = hit.name;
           hit.name = k.title.replace(/\s*\(.*\)$/, '');
         }
+        if (k.direct && qNorm && qNorm !== hit.name.toLowerCase() && qNorm !== kTitleLow && !hit.alias) hit.alias = String(q).trim();
         if (hit.src.indexOf('한국어 위키백과') < 0) hit.src.push('한국어 위키백과');
         usedKo.add(k.title);
       }
     });
 
-    // 3) 연결되지 않은 한국어 위백 결과 (최대 2개, 검색어와 관련된 문서만)
+    // 3) 연결되지 않은 한국어 위백 결과 (검색어와 제목이 맞는 생물 문서만 최대 3개)
     const qTokens = ql.split(/\s+/).filter((t) => t.length >= 2);
     let extra = 0;
     ko.forEach((k) => {
-      if (usedKo.has(k.title) || extra >= 2) return;
+      if (!k || !k.title || usedKo.has(k.title) || extra >= 3) return;
       if (/태풍|동음이의|목록|분류:|^[0-9]|\d+년|\d+월/.test(k.title)) return;
+      if (!isBioWiki(k.title, k.extract, k.description)) return;
       if (/[:：]|프로젝트|영화|드라마|앨범|노래|게임|소설|만화|애니메이션|[A-Za-z]+\d|\d+[A-Za-z]/.test(k.title)) return;
-      if (/정보 검색|알고리즘|소프트웨어|프로그래밍|검색 엔진|컴퓨터/.test(k.extract.slice(0, 140))) return;
+      if (/정보 검색|알고리즘|소프트웨어|프로그래밍|검색 엔진|컴퓨터/.test((k.extract || '').slice(0, 140))) return;
       if (/[과속목강문계]$|아과$|상과$|아목$/.test(k.title) && k.title.toLowerCase() !== ql) return;
-      if (k.extract.length < 25) return;
-      const hay = (k.title + ' ' + k.extract).toLowerCase();
-      if (!qTokens.some((t) => hay.indexOf(t) >= 0)) return;
-      const sci = k.sci || '';
+      if ((k.extract || '').length < 25) return;
+      const titleLow = k.title.toLowerCase();
+      if (!k.direct) {
+        const titleHit = qTokens.some((t) => titleLow.indexOf(t) >= 0);
+        if (!titleHit) return;
+      }
       const cat = inferCat(k.extract + ' ' + k.title);
       const c = {
-        key: 'kowiki:' + k.title, inatId: null, name: k.title.replace(/\s*\(.*\)$/, ''), enName: k.enName || '', sci: sci,
+        key: 'kowiki:' + k.title, inatId: null, name: k.title.replace(/\s*\(.*\)$/, ''), enName: k.enName || '', sci: k.sci || '',
         grp: cat === 'dino' ? '선사 생물' : (cat === 'insect' ? '곤충' : '동물'), cat: cat, img: k.thumb, iucn: null,
         extinct: cat === 'dino', obs: 0, rank: 'wiki', desc: k.extract, wikiTitle: k.title, koDesc: k.extract, koThumb: k.thumb,
-        koUrl: k.url, enDesc: '', enUrl: '', pbdb: null, era: cat === 'dino' ? '선사 생물 · 멸종' : '현대 · 현존', src: ['한국어 위키백과']
+        koUrl: k.url, wikiDesc: k.description || '', enDesc: '', enUrl: '', pbdb: null,
+        era: cat === 'dino' ? '선사 생물 · 멸종' : '현대 · 현존', src: ['한국어 위키백과'],
+        alias: (k.direct && qNorm !== titleLow) ? String(q).trim() : '', direct: !!k.direct
       };
       cands.push(c); extra++;
     });
@@ -437,22 +712,30 @@
       if (!rec || (!rec.nam && !rec.ttl)) return;
       const genus = (rec.gnl || rec.nam || '').toLowerCase();
       const full = (rec.ttl || rec.nam || '').toLowerCase();
+      const recNames = [rec.nam, rec.gnl, rec.ttl].filter(Boolean).map((x) => x.toLowerCase());
       let hit = cands.find((c) => {
         const g = (c.sci || '').toLowerCase().split(' ')[0];
-        return (g && (g === genus || g === full.split(' ')[0])) || (c.name && rec.nam && c.name.toLowerCase() === rec.nam.toLowerCase());
+        const enName = (c.enName || '').toLowerCase();
+        const nm = (c.name || '').toLowerCase();
+        return (g && (g === genus || g === full.split(' ')[0])) || (enName && recNames.indexOf(enName) >= 0) || (nm && recNames.indexOf(nm) >= 0);
       });
       if (hit) {
         hit.pbdb = rec;
         const era = pbdbEra(rec);
-        if (era) hit.era = era;
-        if (rec.ext === '0') { hit.extinct = true; hit.cat = 'dino'; if (hit.grp === '동물' || !hit.grp) hit.grp = '선사 생물'; }
+        if (rec.ext === '0') {
+          if (era) hit.era = era;
+          hit.extinct = true; hit.cat = 'dino';
+          if (hit.grp === '동물' || !hit.grp) hit.grp = '선사 생물';
+          if (!hit.sci && rec.nam) hit.sci = rec.nam;
+        }
         if (hit.src.indexOf('PBDB') < 0) hit.src.push('PBDB');
       } else if (rec.ext === '0') {
         const era = pbdbEra(rec) || '선사 생물';
         const c = {
           key: 'pbdb:' + (rec.oid || full), inatId: null, name: rec.nam || rec.ttl, enName: rec.nam || '', sci: rec.ttl || rec.nam,
           grp: inferGrpFromClade(rec.cll), cat: 'dino', img: '', iucn: null, extinct: true, obs: 0, rank: 'pbdb',
-          desc: '', wikiTitle: '', koDesc: '', koThumb: '', koUrl: '', enDesc: '', enUrl: '', pbdb: rec, era: era, src: ['PBDB']
+          desc: '', wikiTitle: '', koDesc: '', koThumb: '', koUrl: '', wikiDesc: '', enDesc: '', enUrl: '', pbdb: rec,
+          era: era, src: ['PBDB'], alias: ''
         };
         cands.push(c);
       }
@@ -463,6 +746,7 @@
       let hit = cands.find((c) => (c.enName && c.enName.toLowerCase() === en.title.toLowerCase()) || (c.sci && c.sci.toLowerCase() === en.title.toLowerCase()) || c.name.toLowerCase() === en.title.toLowerCase());
       if (hit) {
         hit.enDesc = en.extract; hit.enUrl = en.url;
+        if (!hit.desc && en.extract) hit.desc = en.extract;
         if (!hit.img) hit.img = en.thumb;
         if (hit.src.indexOf('영어 위키백과') < 0) hit.src.push('영어 위키백과');
         if (!hit.sci && en.extract) { const m = en.extract.match(/\b([A-Z][a-z]{2,} [a-z]{3,})\b/); if (m) hit.sci = m[1]; }
@@ -471,7 +755,8 @@
         const c = {
           key: 'enwiki:' + en.title, inatId: null, name: en.title, enName: en.title, sci: '', grp: cat === 'dino' ? '선사 생물' : (cat === 'insect' ? '곤충' : '동물'),
           cat: cat, img: en.thumb, iucn: null, extinct: cat === 'dino', obs: 0, rank: 'wiki', desc: '', wikiTitle: '', koDesc: '',
-          koThumb: '', koUrl: '', enDesc: en.extract, enUrl: en.url, pbdb: null, era: cat === 'dino' ? '선사 생물 · 멸종' : '현대 · 현존', src: ['영어 위키백과']
+          koThumb: '', koUrl: '', wikiDesc: en.desc || '', enDesc: en.extract, enUrl: en.url, pbdb: null,
+          era: cat === 'dino' ? '선사 생물 · 멸종' : '현대 · 현존', src: ['영어 위키백과'], alias: ''
         };
         cands.push(c);
       }
@@ -481,16 +766,17 @@
     cands.forEach((c) => {
       let s = 0;
       const nm = (c.name || '').toLowerCase();
-      const en = (c.enName || '').toLowerCase();
+      const enName = (c.enName || '').toLowerCase();
       const sci = (c.sci || '').toLowerCase();
-      if (nm === ql || en === ql || sci === ql) s += 120;
-      else if (nm.startsWith(ql) || en.startsWith(ql) || sci.startsWith(ql)) s += 55;
-      else if (nm.indexOf(ql) >= 0 || en.indexOf(ql) >= 0 || sci.indexOf(ql) >= 0) s += 25;
+      if (nm === ql || enName === ql || sci === ql) s += 120;
+      else if (nm.startsWith(ql) || enName.startsWith(ql) || sci.startsWith(ql)) s += 55;
+      else if (nm.indexOf(ql) >= 0 || enName.indexOf(ql) >= 0 || sci.indexOf(ql) >= 0) s += 25;
       if (c.rank === 'species' || c.rank === 'subspecies') s += 62;
       else if (c.rank === 'genus') s += 6;
       s += Math.min(20, Math.log10((c.obs || 0) + 1) * 8);
       if (c.wikiTitle) s += 22;
       if (c.pbdb) s += 8;
+      if (c.direct) s += 90;
       c.score = s;
     });
     cands.sort((a, b) => b.score - a.score || (b.obs || 0) - (a.obs || 0));
@@ -507,10 +793,11 @@
         const prevSpecies = prev.rank === 'species' || prev.rank === 'subspecies';
         const curSpecies = c.rank === 'species' || c.rank === 'subspecies';
         if (curSpecies && !prevSpecies) {
-          // 종이 속보다 뒤에 정렬된 경우 종으로 교체하고 이전 속 정보(위백 등)를 옮긴다
           if (!c.wikiTitle && prev.wikiTitle) { c.wikiTitle = prev.wikiTitle; c.koDesc = prev.koDesc; c.koUrl = prev.koUrl; c.koThumb = prev.koThumb; }
           if (!c.img && prev.img) c.img = prev.img;
           if (!c.pbdb && prev.pbdb) c.pbdb = prev.pbdb;
+          if (!c.alias && prev.alias) c.alias = prev.alias;
+          if (prev.direct) c.direct = true;
           prev.src.forEach((x) => { if (c.src.indexOf(x) < 0) c.src.push(x); });
           const idx = dedup.indexOf(prev);
           if (idx >= 0) dedup[idx] = c;
@@ -518,6 +805,8 @@
         } else if (!prev.wikiTitle && c.wikiTitle) {
           prev.wikiTitle = c.wikiTitle; prev.koDesc = c.koDesc; prev.koUrl = c.koUrl; prev.koThumb = c.koThumb;
           if (!prev.img && c.img) prev.img = c.img;
+          if (!prev.alias && c.alias) prev.alias = c.alias;
+          if (c.direct) prev.direct = true;
           if (prev.src.indexOf('한국어 위키백과') < 0) prev.src.push('한국어 위키백과');
         }
         continue;
@@ -529,90 +818,149 @@
     }
     return dedup.slice(0, 10);
   }
-  function inferGrpFromClade(cll) {
-    return ({ Reptilia: '파충강', Mammalia: '포유류', Aves: '조강', Insecta: '곤충', Actinopterygii: '조기강' })[cll] || '선사 생물';
-  }
 
-  /* ───── 실시간 검색 (스트리밍 콜백) ───── */
-  async function searchLive(q, onUpdate) {
+  /* ───── 실시간 백과 검색 (캐시 · 오프라인 · 스트리밍 콜백) ───── */
+  async function searchLive(q, onUpdate, opts) {
     const query = String(q || '').trim();
     if (!query) return [];
+    const cb = typeof onUpdate === 'function' ? onUpdate : () => {};
+    const offlineNow = (typeof navigator !== 'undefined' && navigator.onLine === false);
+    const cached = getSearchCache(query);
+    if (cached && !(opts && opts.force)) {
+      cb(cached.cands, { done: true, cached: true, offline: offlineNow, counts: cached.counts || null });
+      // 하루 넘은 캐시는 온라인일 때 조용히 새로고침
+      if (!offlineNow && Date.now() - (cached.t || 0) > 1000 * 60 * 60 * 24) {
+        fetchLive(query, cb, { silent: true }).catch(() => {});
+      }
+      return cached.cands;
+    }
+    if (offlineNow) {
+      cb([], { done: true, offline: true, counts: { ko: 0, inat: 0, pbdb: 0, en: 0 } });
+      return [];
+    }
+    return fetchLive(query, cb, opts || {});
+  }
+
+  async function fetchLive(query, cb, opts) {
     const isKo = hasKo(query);
-    const tasks = [koWikiSearch(query).catch(() => []), inatSearch(query).catch(() => []), isKo ? Promise.resolve([]) : pbdbSearch(query).catch(() => []), isKo ? Promise.resolve(null) : enSummary(query).catch(() => null)];
-    const [ko, inat, pbdb, en] = await Promise.all(tasks);
+    const [koR, inatR, pbdbR, enR] = await Promise.allSettled([
+      koWikiSearch(query).catch(() => []),
+      inatSearch(query).catch(() => []),
+      isKo ? Promise.resolve([]) : pbdbSearch(query).catch(() => []),
+      isKo ? Promise.resolve(null) : enSummary(query).catch(() => null)
+    ]);
+    const ko = koR.status === 'fulfilled' && Array.isArray(koR.value) ? koR.value : [];
+    const inat = inatR.status === 'fulfilled' && Array.isArray(inatR.value) ? inatR.value : [];
+    let pbdb = pbdbR.status === 'fulfilled' && Array.isArray(pbdbR.value) ? pbdbR.value : [];
+    let en = enR.status === 'fulfilled' ? enR.value : null;
     const src = { ko, inat, pbdb, en };
     let cands = mergeCandidates(src, query);
-    if (typeof onUpdate === 'function') onUpdate(cands, { done: false });
+    if (!opts.silent) cb(cands, { done: false });
 
-    // 2차 보강: 한국어 검색인데 iNat 결과가 없으면, 위백에서 학명/영문명을 뽑아 다시 조회
-    const needSci = !inat.length && ko.length;
-    const latinQuery = !isKo && query.split(/\s+/).length >= 2;
-    if (needSci || latinQuery) {
-      let sci = '';
-      if (needSci) { const k = ko.find((x) => x.sci && x.extract.length > 30); sci = k ? k.sci : ''; }
-      if (!sci && latinQuery) sci = query;
-      if (sci) {
-        const [inat2, pbdb2] = await Promise.allSettled([inatSearch(sci).catch(() => []), pbdbSearch(sci).catch(() => [])]);
-        if (inat2.status === 'fulfilled' && inat2.value && inat2.value.length) src.inat = inat.concat(inat2.value);
-        if (pbdb2.status === 'fulfilled' && pbdb2.value && pbdb2.value.length) src.pbdb = pbdb.concat(pbdb2.value);
-        cands = mergeCandidates(src, query);
+    // 2차 보강: 한국어 문서에서 학명·영문 속명을 뽑아 iNaturalist · PBDB 재조회
+    const bestKo = ko.find((k) => k.sci || k.enName || /^[A-Z][a-z]{3,}$/.test(k.title || '')) || null;
+    const koLooksDino = ko.some((k) => inferCat((k.extract || '') + ' ' + (k.title || '')) === 'dino');
+    if (isKo && bestKo && (!inat.length || (koLooksDino && !pbdb.length))) {
+      let hint = '', reliable = false;
+      if (bestKo.sci && !hasKo(bestKo.sci)) { hint = bestKo.sci; reliable = true; }
+      else if (bestKo.enName && !hasKo(bestKo.enName)) {
+        if (/^[A-Z][a-z]{3,}$/.test(bestKo.enName)) {
+          // 한 단어 영문명(예: Velociraptor)은 GBIF로 실제 생물 분류군인지 확인하고 쓴다 (Armadillo 같은 일반명 오연결 방지)
+          const gm = await gbifMatch(bestKo.enName).catch(() => null);
+          if (gm) { hint = bestKo.enName; reliable = true; }
+        } else { hint = bestKo.enName; reliable = true; }
+      } else if (/^[A-Z][a-z]{3,}$/.test(bestKo.title || '')) { hint = bestKo.title; reliable = true; }
+      if (hint && reliable) {
+        const [inat2, pbdb2] = await Promise.allSettled([inatSearch(hint).catch(() => []), pbdbSearch(hint).catch(() => [])]);
+        let changed = false;
+        if (inat2.status === 'fulfilled' && inat2.value && inat2.value.length) { src.inat = inat.concat(inat2.value); changed = true; }
+        if (pbdb2.status === 'fulfilled' && pbdb2.value && pbdb2.value.length) { src.pbdb = pbdb.concat(pbdb2.value); changed = true; }
+        if (changed) cands = mergeCandidates(src, query);
       }
     }
-    // 영문 검색인데 한국어 위백 결과가 없으면 iNat 한국어명으로 위백 조회
-    const best = cands[0];
-    if (!isKo && best && hasKo(best.name) && !best.wikiTitle) {
-      const ko2 = await koWikiSearch(best.name).catch(() => []);
-      if (ko2.length) { src.ko = ko.concat(ko2); cands = mergeCandidates(src, query); }
+    // 영문 학명(두 단어) 검색이면 PBDB도 확인
+    if (!isKo && !src.pbdb.length && query.split(/\s+/).length >= 2) {
+      try { const pbdb2 = await pbdbSearch(query); if (pbdb2.length) { src.pbdb = pbdb2; cands = mergeCandidates(src, query); } } catch (e) { /* 무시 */ }
     }
-    // 영문 검색인데 iNat도 없고 위백만 있으면 영어 위백 요약으로 보강
-    if (!cands.length && !src.en && !isKo) {
-      src.en = await enSummary(query).catch(() => null);
+    // 영문 검색 폴백: 정확한 문서 제목이 아니면 영어 위키 검색 상위 문서 시도
+    if (!cands.length && !isKo) {
+      if (!src.en) { try { src.en = await enSummary(query); } catch (e) { /* 무시 */ } }
       if (src.en) cands = mergeCandidates(src, query);
+      if (!cands.length) {
+        try {
+          const list = await enSearch(query, 4);
+          for (const item of list) {
+            src.en = item;
+            const c2 = mergeCandidates(src, query);
+            if (c2.length) { cands = c2; break; }
+          }
+        } catch (e) { /* 무시 */ }
+      }
     }
-    if (typeof onUpdate === 'function') onUpdate(cands, { done: true, counts: { ko: src.ko.length, inat: src.inat.length, pbdb: src.pbdb.length, en: src.en ? 1 : 0 } });
+    const counts = { ko: src.ko.length, inat: src.inat.length, pbdb: src.pbdb.length, en: src.en ? 1 : 0 };
+    if (!cands.length && (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+      if (!opts.silent) cb([], { done: true, offline: true, counts });
+      return [];
+    }
+    if (cands.length) setSearchCache(query, cands, counts);
+    if (!opts.silent) cb(cands, { done: true, counts });
     return cands;
   }
 
-  /* ───── 크기 · 서식지 · 식성 추출 ───── */
+  /* ───── 크기 · 무게 · 서식지 · 식성 추출 ───── */
   const UNIT_M = { km: 1000, m: 1, 미터: 1, meter: 1, meters: 1, metre: 1, metres: 1, cm: 0.01, 센티미터: 0.01, centimeter: 0.01, centimeters: 0.01, centimetre: 0.01, centimetres: 0.01, mm: 0.001, 밀리미터: 0.001, millimeter: 0.001, millimeters: 0.001, millimetre: 0.001, millimetres: 0.001, ft: 0.3048, feet: 0.3048 };
 
   function parseSize(text, opts) {
     if (!text) return null;
-    const t = String(text);
-    const re = /(\d+(?:[.,]\d+)?)\s*(?:(?:~|-|–|—|to|에서)\s*(\d+(?:[.,]\d+)?)\s*)?(km|m|cm|mm|미터|센티미터|밀리미터|킬로미터|meters?|metres?|centimeters?|centimetres?|millimeters?|millimetres?|feet|ft)\b/gi;
+    const t = String(text).replace(/\s+/g, ' ');
+    const unitAlt = '킬로미터|km|미터|meters?|metres?|m|센티미터|centimeters?|centimetres?|cm|밀리미터|millimeters?|millimetres?|mm|피트|feet|ft';
+    const re = new RegExp('(\\d+(?:[.,]\\d+)?)\\s*(?:(?:~|-|–|—|to|에서)\\s*(\\d+(?:[.,]\\d+)?)\\s*)?(' + unitAlt + ')(?![A-Za-z])', 'gi');
     const cands = [];
     let m;
     while ((m = re.exec(t))) {
-      const toNum = (s) => parseFloat(String(s).replace(',', '.'));
-      const lo = toNum(m[1]); const hi = m[2] ? toNum(m[2]) : lo;
+      const lo = toNum(m[1]);
+      const hi = m[2] ? toNum(m[2]) : lo;
+      if (!(lo > 0) || !(hi > 0)) continue;
       let unit = m[3].toLowerCase();
       if (unit === '킬로미터') unit = 'km';
+      else if (unit === '미터') unit = 'm';
+      else if (unit === '센티미터') unit = 'cm';
+      else if (unit === '밀리미터') unit = 'mm';
+      else if (unit === '피트' || unit === 'feet') unit = 'ft';
+      else if (/^meters?$|^metres?$/.test(unit)) unit = 'm';
+      else if (/^centimeters?$|^centimetres?$/.test(unit)) unit = 'cm';
+      else if (/^millimeters?$|^millimetres?$/.test(unit)) unit = 'mm';
       const factor = UNIT_M[unit];
       if (!factor) continue;
-      const a = lo * factor, b = hi * factor;
-      const loM = Math.min(a, b), hiM = Math.max(a, b);
+      const loM = Math.min(lo, hi) * factor;
+      const hiM = Math.max(lo, hi) * factor;
       const mid = (loM + hiM) / 2;
       if (!(mid >= 0.001 && mid <= 45)) continue;
-      const before = t.slice(Math.max(0, m.index - 48), m.index).toLowerCase();
-      const after = t.slice(m.index + m[0].length, m.index + m[0].length + 32).toLowerCase();
-      const ctx = before + ' ' + after;
+      const before = t.slice(Math.max(0, m.index - 80), m.index).toLowerCase();
+      const after = t.slice(m.index + m[0].length, m.index + m[0].length + 40).toLowerCase();
+      const bNear = before.slice(-18);
+      const bWide = before.slice(-48);
+      const aNear = after.slice(0, 8);
+      const near = bWide + ' ' + aNear;
       let score = 0;
-      if (/길이|몸길이|체장|전장|키|높이|날개폭|너비|폭|length|long|tall|height|wingspan|span|size|measures|reaches|grows/.test(ctx)) score += 5;
-      if (/몸길이|전체\s*길이|체장|전장|body length|total length|head-body/.test(before)) score += 3;
-      if (/꼬리\s*길이|tail/.test(before)) score -= 2;
-      if (/최대|약|이르|up to|about|around|maximum|max|approximately/.test(ctx)) score += 1;
-      if (/정도/.test(after)) score -= 0.5;
-      if (/^\s*(?:길이로|정도로|높이로|두께|폭으로)/.test(after) && !/몸길이|전체\s*길이|체장|의\s*길이|는\s*길이|은\s*길이/.test(before)) score -= 3;
-      if (/무게|체중|kg|킬로그램|weight|weigh|ton|톤|년|만 |million|years|속도|km\/h|per hour|시속/.test(ctx)) score -= 4;
-      if (/긴|길고|long(?:er|est)?\b/.test(after) && !/길이/.test(ctx)) score += 2;
-      score += Math.min(2, Math.log10(mid * 100 + 1));
-      cands.push({ loM, hiM, mid, score, raw: m[0], unit: m[3], idx: m.index });
+      if (/몸\s*길이|전체\s*길이|전장|체장|body length|total length|head-body|snout-vent/.test(bNear)) score += 7;
+      else if (/길이|length|long\b|measures|reaches|grows|자란다/.test(near)) score += 4.5;
+      if (/(?:키|어깨\s*높이|높이|height|tall|기갑)/.test(near) && !/몸\s*길이|길이|length/.test(near)) score += 4;
+      if (/날개\s*(?:편\s*)?(?:길이|폭)|wingspan|wing ?span/.test(near)) score += 1.5;
+      if (/(?:평균|보통|일반적|성체|성숙한|다 자란|adult|typically|average|usually|generally)/.test(before.slice(-60))) score += 3;
+      if (/(?:최대|가장\s*(?:긴|큰)|maximum|max\b|largest|longest|record|기록|예외|표본)/.test(before.slice(-30))) score -= 2.5;
+      if (/(?:독침|발톱|이빨|두개골|꼬리|수염\s*판|등지느러미|음경|생식기|뇌|심장|혀|창자|알|새끼|태아|유아|juvenile|hatchling|calf|egg|claw|tooth|skull|tail|sting|penis|brain|heart|tongue|baleen|dorsal|flipper|지느러미|주둥이|머리뼈)/.test(bNear)) score -= 6;
+      if (/(?:두께|폭으로|넓이|면적|깊이|거리|속도|고도|수심|m\/s|km\/h|per hour|시속|년|만\s*년|million years|떨어|떨어진)/.test(near)) score -= 6;
+      const hasLenWord = /길이|length|long\b|키|높이|height|tall|wingspan|날개|자란다|grows|measures|reaches/.test(near);
+      if (/(?:무게|체중|kg|킬로그램|weight|weigh|ton|톤|그램)/.test(near) && !hasLenWord) score -= 5;
+      if (/까지\s*(?:자란|크|달)/.test(aNear)) score -= 0.5;
+      score += Math.min(1.5, Math.log10(mid * 100 + 1) * 0.4);
+      cands.push({ loM, hiM, mid, score, raw: m[0], unit, idx: m.index });
     }
     if (!cands.length) return null;
     let pool = cands;
     if (opts && opts.preferLarge) {
-      // 공룡·선사 생물은 2 m 미만 수치(투구·발톱·돛 높이 등)를 몸길이로 잘못 잡지 않는다
-      const big = cands.filter((c) => c.mid >= 2);
+      const big = cands.filter((c) => c.mid >= 0.8);
       if (!big.length) return null;
       pool = big;
     }
@@ -620,82 +968,120 @@
     const best = pool[0];
     if (best.score < 0) return null;
     const fmtNum = (v) => String(Math.round(v * 100) / 100);
+    const fmtLen = (v) => v >= 1 ? fmtNum(v) + ' m' : (Math.round(v * 1000) / 10) + ' cm';
+    const labelTight = t.slice(Math.max(0, best.idx - 18), best.idx).toLowerCase() + ' ' + t.slice(best.idx + best.raw.length, best.idx + best.raw.length + 6).toLowerCase();
+    const labelWide = t.slice(Math.max(0, best.idx - 48), best.idx).toLowerCase() + ' ' + t.slice(best.idx + best.raw.length, best.idx + best.raw.length + 8).toLowerCase();
     let label = '몸길이';
-    const contextAll = t.slice(Math.max(0, t.indexOf(best.raw) - 60), t.indexOf(best.raw) + best.raw.length + 24);
-    if (/날개폭|wing ?span|wingspan/i.test(contextAll)) label = '날개폭';
-    else if (/키|높이|height|tall/i.test(contextAll) && !/몸길이|length/i.test(contextAll)) label = '키';
+    if (/날개\s*(?:편\s*)?(?:길이|폭)|wingspan|wing ?span/i.test(labelTight)) label = '날개폭';
+    else if (/(?:몸\s*길이|전체\s*길이|전장|체장|body length|total length|head-body|길이|length)/i.test(labelWide)) label = '몸길이';
+    else if (/(?:키|어깨\s*높이|높이|height|tall|기갑)/i.test(labelWide)) label = '키';
+    else label = '크기';
     let sizeText;
-    if (best.loM === best.hiM) {
-      sizeText = label + ' 약 ' + (best.mid >= 1 ? fmtNum(best.mid) + ' m' : Math.round(best.mid * 100) + ' cm');
-    } else if (best.hiM >= 1) {
-      sizeText = label + ' ' + fmtNum(best.loM) + '~' + fmtNum(best.hiM) + ' m';
-    } else {
-      sizeText = label + ' ' + Math.round(best.loM * 100) + '~' + Math.round(best.hiM * 100) + ' cm';
-    }
+    if (best.loM === best.hiM) sizeText = label + ' 약 ' + fmtLen(best.mid);
+    else if (best.hiM >= 1) sizeText = label + ' ' + fmtNum(best.loM) + '~' + fmtNum(best.hiM) + ' m';
+    else sizeText = label + ' ' + (Math.round(best.loM * 1000) / 10) + '~' + (Math.round(best.hiM * 1000) / 10) + ' cm';
     return { sizeM: Math.round(best.mid * 1000) / 1000, lo: best.loM, hi: best.hiM, label, sizeText };
   }
 
   function parseWeight(text) {
     if (!text) return '';
-    const t = String(text);
-    const m = t.match(/(\d+(?:[.,]\d+)?)\s*(?:[~\-–]|to)?\s*(\d+(?:[.,]\d+)?)?\s*(kg|킬로그램|kilograms?|t\b|tons?|tonnes?|톤)/i);
-    if (!m) return '';
-    const unit = m[3].toLowerCase();
-    const isTon = /^t|ton|톤/.test(unit);
-    const val = (s) => parseFloat(String(s).replace(',', '.'));
-    const lo = val(m[1]); const hi = m[2] ? val(m[2]) : lo;
-    if (isTon) return (lo === hi ? lo : lo + '~' + hi) + ' t';
-    if (lo >= 1000) return (lo === hi ? Math.round(lo / 1000) : Math.round(lo / 1000) + '~' + Math.round(hi / 1000)) + ' t';
-    return (lo === hi ? lo : lo + '~' + hi) + ' kg';
+    const t = String(text).replace(/\s+/g, ' ');
+    const unit = '(kg|킬로그램|kilograms?|t(?![a-z])|tons?|tonnes?|톤)';
+    const fmt = (lo, hi, u) => {
+      if (/^(t|ton|tons|tonne|tonnes|톤)$/i.test(u)) return (lo === hi ? lo : lo + '~' + hi) + ' t';
+      if (lo >= 1000) return (lo === hi ? Math.round(lo / 1000) : Math.round(lo / 1000) + '~' + Math.round(hi / 1000)) + ' t';
+      return (lo === hi ? lo : lo + '~' + hi) + ' kg';
+    };
+    const kwRe = new RegExp('(?:몸무게|체중|무게|weight|weighs?|weighing|weighed)\\s*(?:은|는|이|가|of|is)?\\s*(?:약|about|around|up to|최대|nearly)?\\s*(\\d+(?:[.,]\\d+)?)\\s*(?:(?:~|-|–|—|to)\\s*(\\d+(?:[.,]\\d+)?)\\s*)?' + unit, 'i');
+    let m = kwRe.exec(t);
+    if (m) { const lo = toNum(m[1]); const hi = m[2] ? toNum(m[2]) : lo; if (isFinite(lo) && isFinite(hi)) return fmt(lo, hi, m[3]); }
+    const genRe = new RegExp('(\\d+(?:[.,]\\d+)?)\\s*(?:(?:~|-|–|—|to)\\s*(\\d+(?:[.,]\\d+)?)\\s*)?' + unit, 'i');
+    m = genRe.exec(t);
+    if (m) { const lo = toNum(m[1]); const hi = m[2] ? toNum(m[2]) : lo; if (isFinite(lo) && isFinite(hi)) return fmt(lo, hi, m[3]); }
+    return '';
   }
 
   function parseDiet(text) {
-    const t = text || '';
-    if (/여과\s*섭식|플랑크톤을?\s*(걸러|먹)|filter[- ]feed/i.test(t)) return { vl: '여과섭식', sb: '' };
+    if (!text) return null;
+    const t = String(text).replace(/\s+/g, ' ');
+    if (/여과\s*섭식|filter[- ]feed/i.test(t) || /크릴을?\s*(?:주식|먹|잡아)|플랑크톤을?\s*(?:먹|걸러|여과)/.test(t)) return { vl: '여과섭식', sb: '크릴 · 플랑크톤' };
     if (/잡식|omnivor/i.test(t)) return { vl: '잡식', sb: '' };
-    if (/초식|herbivor|먹이로 (풀|나뭇잎|식물)/i.test(t)) return { vl: '초식', sb: '' };
-    if (/육식|carnivor|predator|포식자|사냥해|먹이로/i.test(t)) return { vl: '육식', sb: '' };
+    if (/초식|herbivor/i.test(t)) return { vl: '초식', sb: '' };
+    if (/육식|carnivor|predator|포식자|사냥해|잡아먹|먹이로\s*삼/i.test(t)) return { vl: '육식', sb: '' };
+    if (/식충|insectivor/i.test(t)) return { vl: '육식', sb: '곤충' };
+    const sents = splitSentences(t).filter((s) => /먹|사냥|포식|잡아|feeding|feeds?|prey|diet/i.test(s)).slice(0, 8).join(' ');
+    const plantRe = /(?:풀|풀잎|나뭇잎|나무\s*잎|잎|열매|대나무|식물|씨앗|꽃|수액|과일|해조류|해초|건초|나무뿌리|뿌리|grasses|grass|plants?|leaves|fruits?|seeds?|bamboo|nectar|aquatic plants)/i;
+    const meatRe = /(?:곤충|벌레|고기|물고기|생선|설치류|쥐|새|사슴|영양|가젤|물범|물개|크릴|플랑크톤|연체동물|갑각류|지렁이|개구리|뱀|도마뱀|무척추동물|척추동물|insects?|fish|meat|carrion|rodents?|birds?|mollusks?|crustaceans?|krill|squid|worms?|frogs?|lizards?|snakes?)/i;
+    const hasPlant = plantRe.test(sents), hasMeat = meatRe.test(sents);
+    if (hasPlant && hasMeat) return { vl: '잡식', sb: '' };
+    if (hasPlant) return { vl: '초식', sb: '' };
+    if (hasMeat) return { vl: '육식', sb: '' };
     return null;
   }
-  function dietDetail(text) {
+  function dietDetail(text, dietVl) {
     if (!text) return '';
     const t = String(text).replace(/\s+/g, ' ');
-    let m = t.match(/(?:주로|주 먹이는|먹이는?|먹고 산다|먹는다)[^\n.。]{0,2}([가-힣A-Za-z·,\s]{2,28}?)(?:을|를|으로|를 먹|을 먹|이다|이다\.| 먹)/);
-    if (m && m[1] && m[1].trim().length >= 2) return m[1].trim().replace(/[.,]$/, '');
-    m = t.match(/먹이(?:는|로)\s*([^.!?。]{2,30})/);
-    if (m) return m[1].trim().replace(/[.,]$/, '');
-    return '';
+    const sents = splitSentences(t).filter((s) => /먹|사냥|포식|잡아|feeding|feeds?|prey|diet/i.test(s)).slice(0, 8).join(' ');
+    if (!sents) return '';
+    const plantWords = ['풀', '풀잎', '나뭇잎', '열매', '대나무', '식물', '씨앗', '수액', '과일', '해조류', '해초', '뿌리', '꽃'];
+    const meatWords = ['곤충', '벌레', '고기', '물고기', '설치류', '사슴', '영양', '가젤', '물범', '물개', '크릴', '플랑크톤', '연체동물', '갑각류', '지렁이', '무척추동물', '척추동물', '꿀'];
+    let foodWords = plantWords.concat(meatWords);
+    if (dietVl === '초식') foodWords = plantWords;
+    else if (dietVl === '육식') foodWords = meatWords;
+    else if (dietVl === '여과섭식') foodWords = ['크릴', '플랑크톤', '물고기', '새우'];
+    const found = [];
+    foodWords.forEach((w) => { if (found.length < 5 && sents.indexOf(w) >= 0) found.push(w); });
+    const cleaned = found.filter((w) => !found.some((x) => x !== w && x.indexOf(w) >= 0)).slice(0, 4);
+    return cleaned.join(' · ');
   }
+
   function parseHabitat(text) {
     if (!text) return '';
     const t = String(text).replace(/\s+/g, ' ');
     const S = splitSentences(t);
-    for (const sent of S) {
-      if (/서식|분포|서식지/.test(sent) && !/년 전|화석|시대에 살|\b(?:mya|million years)\b/i.test(sent)) {
-        const clean = String(sent).replace(/\([^)]*\)/g, ' ').replace(/\(\s*\)/g, ' ');
+    const clean = (s) => String(s).replace(/\([^)]*\)/g, ' ').replace(/\(\s*\)/g, ' ').replace(/\s+/g, ' ').trim();
+    const tidy = (out) => {
+      let x = String(out || '').replace(/^.*?(?:주로|주로는|서식지?는|분포는|모식종은|또는)\s*/, '');
+      x = x.replace(/^[가-힣A-Za-z0-9·,\-\s]{2,18}?(?:은|는|이|가|도)\s+/, '');
+      x = x.replace(/^[에의]\s*/, '').replace(/[.!?。]$/, '').replace(/\s+/g, ' ').trim();
+      return x;
+    };
+    const ok = (x) => x.length >= 2 && x.length <= 44 && !/년|시대|화석|만\s*년/.test(x);
+    const scan = (strongOnly) => {
+      for (const raw of S) {
+        const sent = clean(raw);
+        if (!sent) continue;
+        // 지질 시대 문장은 앞쪽의 분포 절만 살리고 "…년 전" 이후는 자른다
+        const cutAt = sent.search(/년 전|mya|million years|화석/i);
+        const usable = (cutAt >= 0 ? sent.slice(0, cutAt) : sent).trim();
+        if (!usable) continue;
+        const hitWord = strongOnly ? /서식|분포|자생/.test(usable) : /산다|살아간다|살고/.test(usable);
+        if (!hitWord) continue;
         let out = '';
-        const m = clean.match(/([가-힣A-Za-z][가-힣A-Za-z·,\s]{1,60}?)(?:에|에서|의)\s*(?:서식|분포|서식지)/);
-        if (m) out = m[1];
-        else {
-          const m2 = clean.match(/서식지?는\s*([^.!?。]{2,42})/);
-          if (m2) out = m2[1];
+        let m = usable.match(/([가-힣A-Za-z][가-힣A-Za-z·,\-\s]{1,60}?)\s*(?:에|에서)\s*(?:서식|분포|자생|산다|살아간다|살고)/);
+        if (m) out = tidy(m[1]);
+        if (!out) {
+          m = usable.match(/([가-힣A-Za-z][가-힣A-Za-z·,\-\s]{1,44}?)\s*(?:을|를)\s*(?:서식지|주\s*서식지|터전)로/);
+          if (m) out = tidy(m[1]);
         }
-        out = out.split(/이며,|이고,|,?\s*그리고\s*/).pop();
-        out = out.replace(/^.*?(?:주로|주로는|서식지?는|분포는|모식종은|또는)\s*/, '').replace(/[.!?。]$/, '').trim();
-        if (out.length >= 2 && out.length <= 46) return out;
+        if (!out) {
+          m = usable.match(/(?:서식지?는|분포(?:는| 지역은)?|서식\s*지역은)\s*([^.!?。]{2,42})/);
+          if (m) out = tidy(m[1]);
+        }
+        if (ok(out)) return out;
       }
-    }
+      return '';
+    };
+    const strong = scan(true);
+    if (strong) return strong;
+    const weak = scan(false);
+    if (weak) return weak;
+    const m2 = t.match(/(?:^|[.!?。]\s*|에\s+)([가-힣A-Za-z]{2,12}(?:\s*[·,]\s*[가-힣A-Za-z]{2,12})*)\s*(?:지역)?에서\s*서식(?:했던|하는|한다)/);
+    if (m2) { const x = tidy(m2[1]); if (ok(x)) return x; }
     return '';
   }
 
   /* ───── 실시간 상세 조립 ───── */
-  async function koWikiFull(title) {
-    const params = new URLSearchParams({ action: 'query', format: 'json', formatversion: '2', origin: '*', titles: title, prop: 'extracts', explaintext: '1', redirects: '1' });
-    const d = await fetchJSON('https://ko.wikipedia.org/w/api.php?' + params.toString(), 8500);
-    const p = d && d.query && d.query.pages && d.query.pages[0];
-    return p && p.extract ? cleanExtract(p.extract) : '';
-  }
-
   function taxLine(rankName, text) { return { rk: rankName, tn: text }; }
   function translatedTaxon(latin, koHint) {
     if (koHint) return koHint + ' ' + latin;
@@ -724,18 +1110,49 @@
     if (speciesName) out.push(taxLine('종', (rec.ttl || speciesName)));
     return out;
   }
+  function buildTaxFromGbif(rec, speciesName) {
+    if (!rec) return [];
+    const map = [['kingdom', '계'], ['phylum', '문'], ['class', '강'], ['order', '목'], ['family', '과'], ['genus', '속']];
+    const out = [];
+    map.forEach(([k, rk]) => {
+      const v = rec[k];
+      if (v && !/^(NO_|UNKNOWN)/i.test(v)) out.push(taxLine(rk, GLOSSARY[v] ? GLOSSARY[v] + ' ' + v : v));
+    });
+    const sp = rec.species || rec.canonicalName || speciesName;
+    if (sp) out.push(taxLine('종', sp));
+    return out;
+  }
 
   async function buildLiveDetail(cand) {
+    const key = cand && cand.key;
+    const cached = getDetailCache(key);
+    if (cached) return Object.assign({}, cached, { cached: true });
+
     const out = Object.assign({}, cand, {
       live: true, notes: [], sources: Array.isArray(cand.src) ? cand.src.slice() : [], extra: {}, summary: '',
       tax: [], specs: {}, iucn: cand.iucn || null, era: cand.era || '현대 · 현존', translation: 'none'
     });
     out.sourceList = [];
-    if (cand.src && cand.src.indexOf('한국어 위키백과') >= 0) out.sourceList.push({ id: 'kw', label: '한국어 위키백과', ico: 'kw', url: cand.koUrl || '' });
-    if (cand.src && cand.src.indexOf('iNaturalist') >= 0) out.sourceList.push({ id: 'in', label: 'iNaturalist', ico: 'in', url: cand.inatId ? 'https://www.inaturalist.org/taxa/' + cand.inatId : '' });
-    if (cand.src && cand.src.indexOf('PBDB') >= 0) out.sourceList.push({ id: 'pb', label: 'PBDB', ico: 'pb', url: cand.pbdb && cand.pbdb.oid ? 'https://paleobiodb.org/classic/checkTaxonInfo?taxon_no=' + String(cand.pbdb.oid).replace('txn:', '') : '' });
-    if (cand.src && cand.src.indexOf('영어 위키백과') >= 0) out.sourceList.push({ id: 'en', label: '영어 위키백과', ico: 'w', url: cand.enUrl || '' });
-    if (cand.src && cand.src.indexOf('위키미디어 공용') >= 0) out.sourceList.push({ id: 'wc', label: '위키미디어 공용', ico: 'wc', url: '' });
+    const addSource = (id, label, ico, url) => {
+      if (out.sourceList.every((s) => s.id !== id)) out.sourceList.push({ id, label, ico, url: url || '' });
+    };
+    if (cand.src && cand.src.indexOf('한국어 위키백과') >= 0) addSource('kw', '한국어 위키백과', 'kw', cand.koUrl || '');
+    if (cand.src && cand.src.indexOf('iNaturalist') >= 0) addSource('in', 'iNaturalist', 'in', cand.inatId ? 'https://www.inaturalist.org/taxa/' + cand.inatId : '');
+    if (cand.src && cand.src.indexOf('PBDB') >= 0) addSource('pb', 'PBDB', 'pb', cand.pbdb && cand.pbdb.oid ? 'https://paleobiodb.org/classic/checkTaxonInfo?taxon_no=' + String(cand.pbdb.oid).replace('txn:', '') : '');
+    if (cand.src && cand.src.indexOf('영어 위키백과') >= 0) addSource('en', '영어 위키백과', 'w', cand.enUrl || '');
+    if (cand.src && cand.src.indexOf('위키미디어 공용') >= 0) addSource('wc', '위키미디어 공용', 'wc', '');
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      out.summary = cand.desc || cand.summary || '오프라인 상태예요. 인터넷에 연결되면 자세한 설명을 불러올 수 있어요.';
+      out.specs = {
+        habitat: { vl: '인터넷 연결 후 확인', sb: '' },
+        size: { vl: cand.sizeText || '크기 정보 없음', sb: '' },
+        diet: { vl: '인터넷 연결 후 확인', sb: '' },
+        era: { vl: out.era, sb: out.extinct ? '화석으로 남은 선사 생물' : '현재 지구에 살아요' }
+      };
+      out.translation = 'offline';
+      return out;
+    }
 
     // 1) iNaturalist 상세 (분류 사슬 · IUCN · 사진)
     let inat = null;
@@ -745,108 +1162,175 @@
         inat = d && d.results && d.results[0];
       } catch (e) { inat = null; }
     }
-    out.inat = inat;
     if (inat) {
       const cs = inat.conservation_status || {};
       if ((cs.status || '').toUpperCase()) out.iucn = cs.status.toUpperCase();
       if (inat.extinct) out.extinct = true;
       const ph = inat.default_photo || {};
-      if (ph.medium_url) { out.img = largePhoto(ph.medium_url); out.credit = (ph.attribution_name || ph.attribution || '').replace(/\s+/g, ' ').trim() + (ph.license_code ? ' · ' + ph.license_code.toUpperCase() : ''); }
-      if (inat.preferred_common_name) out.name = inat.preferred_common_name;
+      if (ph.medium_url) {
+        out.img = largePhoto(ph.medium_url);
+        out.credit = (ph.attribution_name || ph.attribution || '').replace(/\s+/g, ' ').trim() + (ph.license_code ? ' · ' + ph.license_code.toUpperCase() : '');
+      }
+      if (inat.preferred_common_name && (hasKo(inat.preferred_common_name) || !hasKo(out.name))) out.name = inat.preferred_common_name;
       out.sci = inat.name || out.sci;
       out.obs = inat.observations_count || out.obs;
       if (inat.wikipedia_summary && !cand.koDesc) out.inatSummary = cleanExtract(inat.wikipedia_summary);
       out.tax = buildTaxFromInat(inat.ancestors, out.name, out.sci);
     }
 
-    // 2) 본문: 한국어 위키 → (없으면) 영어 위키/iNat 영어 → 번역
-    let koText = cand.koDesc || '';
+    // 2) 한국어 위키백과 전체 본문
+    let koIntro = cand.koDesc || '';
+    let koFull = '';
     if (cand.wikiTitle) {
-      try { const full = await koWikiFull(cand.wikiTitle); if (full && full.length > koText.length) koText = full; } catch (e) { /* 기존 요약 유지 */ }
+      try {
+        const f = await wikiFull('ko', cand.wikiTitle);
+        if (f) {
+          if (f.intro && f.intro.length > koIntro.length) koIntro = f.intro;
+          koFull = (f.full || '').slice(0, 26000);
+        }
+      } catch (e) { /* 요약 유지 */ }
     }
+    if (!koFull) koFull = cand.rawExtract || koIntro;
+    if (!koIntro && koFull) koIntro = cleanExtract(koFull);
+
+    const preferLarge = !!out.extinct;
+    let size = parseSize(koFull, { preferLarge });
+    let weight = parseWeight(koFull);
+    let diet = parseDiet(koFull);
+    let habitat = parseHabitat(koFull);
+
+    // 3) 영어 위키백과: 설명이 짧거나, 선사 생물이거나, 크기·무게·식성·서식지가 비었을 때 보강
     let enText = cand.enDesc || '';
     let enUrl = cand.enUrl || '';
-    const needEn = !koText || koText.length < 90 || out.extinct;
+    let enFullText = '';
+    const needEn = !koIntro || koIntro.length < 90 || out.extinct || (!size && !weight) || !diet || !habitat;
     if (needEn) {
-      const titleTry = [out.sci, out.enName, (cand.enName || '')].filter((t, i, a) => t && !hasKo(t) && a.indexOf(t) === i);
+      const titleTry = [out.sci, out.enName, cand.enName, cand.sci].filter((t, i, a) => t && !hasKo(t) && a.indexOf(t) === i);
       const tried = new Set();
-      for (const tt of titleTry.slice(0, 2)) {
-        if (tried.has(tt)) continue; tried.add(tt);
-        try { const s = await enSummary(tt); if (s && s.extract.length > enText.length) { enText = s.extract; enUrl = s.url; if (!out.img && s.thumb) out.img = s.thumb; } } catch (e) { /* 다음 제목 시도 */ }
+      for (const tt of titleTry.slice(0, 3)) {
+        if (!tt || tried.has(tt.toLowerCase())) continue;
+        tried.add(tt.toLowerCase());
+        try {
+          const s = await enSummary(tt);
+          if (s && s.extract && s.extract.length > enText.length) {
+            enText = s.extract; enUrl = s.url;
+            if (!out.img && s.thumb) out.img = s.thumb;
+          }
+        } catch (e) { /* 다음 제목 */ }
         if (enText && enText.length > 120) break;
       }
       if (!enText && out.inatSummary) enText = out.inatSummary;
+      const stillNeed = (!size && !weight) || !diet || !habitat;
+      if (stillNeed) {
+        const fullTitle = (out.sci || out.enName || cand.enName || '').trim();
+        if (fullTitle && !hasKo(fullTitle)) {
+          try {
+            const ef = await wikiFull('en', fullTitle);
+            if (ef && ef.full) enFullText = ef.full.slice(0, 26000);
+          } catch (e) { /* 무시 */ }
+        }
+      }
     }
-    if (enUrl && out.sourceList.every((s) => s.id !== 'en')) out.sourceList.push({ id: 'en', label: '영어 위키백과', ico: 'w', url: enUrl });
-    if (!out.credit && out.img && out.img.indexOf('wikimedia') >= 0) out.credit = '위키미디어 공용';
-    if (!out.credit && out.img && out.img.indexOf('inaturalist') >= 0) out.credit = 'iNaturalist';
+    const enAll = (enFullText || enText || '').trim();
+    if (!size && enAll) size = parseSize(enAll, { preferLarge });
+    if (!weight && enAll) weight = parseWeight(enAll);
+    if (!diet && enAll) diet = parseDiet(enAll);
+    if (!habitat && enAll) {
+      const hm = enAll.match(/(?:habitat|found in|native to|inhabits?|lives? in|occurs? in|endemic to)\s+([^.!?;,]{4,60})/i);
+      if (hm) {
+        try {
+          const tr = await translateBlock(hm[1]);
+          habitat = (tr.ok ? tr.text : hm[1]).replace(/[.,]$/, '').slice(0, 46);
+        } catch (e) { habitat = hm[1].replace(/[.,]$/, '').slice(0, 46); }
+      }
+    }
+    let eraText = out.extinct ? (extractEra(koFull) || extractEra(enAll)) : '';
+    if (enUrl) addSource('en', '영어 위키백과', 'w', enUrl);
+    if (!out.credit) {
+      if (out.img && out.img.indexOf('inaturalist') >= 0) out.credit = 'iNaturalist';
+      else if (out.img && out.img.indexOf('wikimedia') >= 0) out.credit = '위키미디어 공용';
+      else if (out.img) out.credit = out.credit || '';
+    }
+    if (!out.img) {
+      const photoQuery = out.sci || out.enName || out.name;
+      const cp = await commonsPhoto(photoQuery).catch(() => '');
+      if (cp) { out.img = cp; out.credit = '위키미디어 공용'; addSource('wc', '위키미디어 공용', 'wc', ''); }
+    }
 
+    // 4) 소개·관찰 노트
     let bodyText = '';
-    if (koText && koText.length >= 30) {
-      bodyText = koText; out.translation = 'ko';
-    } else if (enText) {
-      // 긴 원문은 첫 1,300자만 번역
-      const clipped = enText.length > 1300 ? enText.slice(0, 1250) : enText;
+    const koreanBody = koFull || koIntro;
+    if (koreanBody && koreanBody.length >= 30) {
+      bodyText = koreanBody; out.translation = 'ko';
+    } else if (enAll) {
+      const clipped = enAll.length > 1300 ? enAll.slice(0, 1250) : enAll;
       const tr = await translateBlock(clipped);
       if (tr.ok && tr.translated) { bodyText = tr.text; out.translation = 'translated'; }
       else {
         bodyText = clipped; out.translation = 'fallback';
-        const terms = (tr.terms && tr.terms.length) ? tr.terms : glossaryTerms(clipped);
-        out.extra.terms = terms;
+        out.extra.terms = (tr.terms && tr.terms.length) ? tr.terms : glossaryTerms(clipped);
       }
-    } else if (koText) { bodyText = koText; out.translation = 'ko'; }
-
-    // 3) 소개 · 관찰 노트 문장 나누기
+    } else if (koreanBody) { bodyText = koreanBody; out.translation = 'ko'; }
     const cleanBody = bodyText.replace(/^.*?(?:은|는)\s*(?:다음과 같다|다음을 가리킨다)\.?\s*/, '').replace(/\s+/g, ' ').trim();
     const sents = splitSentences(cleanBody);
+    const goodSent = (s) => s && s.length > 12 && s.length < 220 && !/^==|위키백과|이 문서는|이 글은|출처/.test(s);
     if (sents.length) {
-      out.summary = sents.slice(0, 2).join(' ').slice(0, 300);
-      out.notes = sents.slice(2, 6).map((s) => s.length > 150 ? s.slice(0, 148) + '…' : s).filter((s) => s.length > 12).slice(0, 3);
-      if (!out.notes.length && sents.length > 1) out.notes = [sents[sents.length - 1].slice(0, 150)];
+      const good = sents.filter(goodSent);
+      out.summary = (good.slice(0, 2).join(' ') || cleanBody).slice(0, 320);
+      out.notes = good.slice(2, 8).map((s) => s.length > 150 ? s.slice(0, 148) + '…' : s).filter(Boolean).slice(0, 3);
+      if (!out.notes.length && good.length > 1) out.notes = [good[good.length - 1].slice(0, 150)];
     } else if (cleanBody) {
-      out.summary = cleanBody.slice(0, 260);
+      out.summary = cleanBody.slice(0, 280);
     }
     if (out.translation === 'fallback') {
       out.notes = (out.extra.terms || []).slice(0, 4).map((t) => '영어 용어 풀이 · ' + t);
     }
 
-    // 4) 스펙 추출
-    const allText = [koText, enText].filter(Boolean).join(' ');
-    const size = parseSize(allText, { preferLarge: !!out.extinct });
-    const weight = parseWeight(allText);
-    const diet = parseDiet(allText);
-    let habitat = parseHabitat(koText);
-    if (!habitat && enText) {
-      const hm = enText.match(/(?:habitat|found in|native to|inhabits?|lives? in|occurs? in|endemic to)\s+([^.!?;]{4,70})/i);
-      if (hm) {
-        const tr = await translateBlock(hm[1]);
-        habitat = (tr.ok ? tr.text : hm[1]).replace(/[.,]$/, '').slice(0, 46);
-      }
-    }
+    // 5) 시대 · 스펙
+    if (out.extinct) out.era = eraText || out.era || '선사 생물 · 멸종';
     if (!habitat) habitat = '서식지 정보는 위키백과 원문 참고';
+    const dietDetailText = diet ? dietDetail(koreanBody, diet.vl) : '';
     out.specs = {
       habitat: { vl: habitat, sb: '' },
-      size: size ? { vl: size.sizeText, sb: weight ? ('무게 ' + weight) : '' } : { vl: weight ? ('무게 ' + weight) : '크기 정보 없음', sb: '' },
-      diet: { vl: diet ? diet.vl : '식성 정보는 원문 참고', sb: '' },
+      size: size ? { vl: size.sizeText, sb: weight ? ('몸무게 ' + weight) : '' } : { vl: weight ? ('무게 ' + weight) : '크기 정보 없음', sb: '' },
+      diet: { vl: diet ? diet.vl : '식성 정보는 원문 참고', sb: dietDetailText || (diet && diet.sb) || '' },
       era: { vl: out.era || '현대 · 현존', sb: out.extinct ? '화석으로 남은 선사 생물' : '현재 지구에 살아요' }
     };
-    if (size) { out.sizeM = size.sizeM; out.sizeLabel = size.label; out.sizeText = size.sizeText; out.sizeSub = weight ? ('몸무게 ' + weight) : ''; }
+    if (size) {
+      out.sizeM = size.sizeM; out.sizeLabel = size.label; out.sizeText = size.sizeText;
+      out.sizeSub = weight ? ('몸무게 ' + weight) : '';
+    } else if (weight) {
+      out.sizeText = '무게 ' + weight;
+    }
 
-    // 5) 분류 체계 보완 (PBDB)
+    // 6) 분류 체계 보완 (PBDB · GBIF)
     if (out.pbdb) {
-      if (!out.tax.length) out.tax = buildTaxFromPbdb(out.pbdb, out.name);
-      if (out.extinct && (!cand.era || /현존|멸종$/.test(cand.era) || cand.era === '선사 생물 · 멸종')) {
+      const pbTax = buildTaxFromPbdb(out.pbdb, out.name);
+      if (out.extinct && pbTax.length >= 4) out.tax = pbTax;
+      else if (!out.tax.length && pbTax.length) out.tax = pbTax;
+      if (out.extinct && (!out.era || /현존|멸종$|선사 생물/.test(out.era))) {
         const e = pbdbEra(out.pbdb);
         if (e) { out.era = e; out.specs.era.vl = e; }
       }
+      if (!out.sci && out.pbdb.nam) out.sci = out.pbdb.nam;
     }
-    if (!out.tax.length && out.sci) {
-      const g = GLOSSARY[out.grp] || out.grp || '';
-      out.tax = [taxLine('종', out.name + ' ' + out.sci)];
+    if (!out.tax.length) {
+      const gname = out.sci || out.enName || cand.enName || '';
+      if (gname && !hasKo(gname)) {
+        const gm = await gbifMatch(gname).catch(() => null);
+        if (gm) {
+          out.tax = buildTaxFromGbif(gm, out.name);
+          addSource('gbif', 'GBIF', 'wc', 'https://www.gbif.org/species/' + gm.usageKey);
+          if (!out.sci && gm.canonicalName) out.sci = gm.canonicalName;
+        }
+      }
     }
-    // 6) IUCN 없고 현존 생물이면 null 유지
+    if (!out.tax.length && out.sci) out.tax = [taxLine('종', out.name + ' ' + out.sci)];
     if (out.iucn && !/^(LC|NT|VU|EN|CR|DD|NE)$/.test(out.iucn)) out.iucn = null;
     if (out.extinct) out.iucn = null;
+    delete out.loading;
+
+    try { setDetailCache(key, out); updateSearchCacheCandidate(key, out); } catch (e) { /* 캐시 저장 실패해도 표시 */ }
     return out;
   }
 
@@ -862,7 +1346,8 @@
   }
 
   window.BIODEX_LIVE = {
-    searchLive, buildLiveDetail, translateBlock, parseSize, parseDiet, parseHabitat, sizeCompare, pbdbEra,
-    GLOSSARY, STAGES, cleanExtract, largePhoto
+    searchLive, buildLiveDetail, translateBlock, parseSize, parseWeight, parseDiet, parseHabitat, sizeCompare, pbdbEra,
+    extractSci, extractEnName, extractEra, cleanExtract, cleanPlain, largePhoto, wikiThumb, commonsPhoto, gbifMatch, isBioWiki,
+    GLOSSARY, STAGES
   };
 })();

@@ -1,7 +1,8 @@
 /* 탐험도감 — 오프라인 캐시 서비스 워커
-   내장 도감·화면·글꼴·아이콘·사진은 기기에 저장하고, 실시간 검색(위키백과·iNaturalist·PBDB·번역)은 항상 네트워크로 직접 보냅니다. */
-/* v1.0.0-r1 — 첫 정식 오픈: 내장 71종 도감 + 실시간 다중 소스 검색 + 사람과의 크기 비교 바 + 내 도감(sessionStorage 홈 복귀 규칙) */
-const CACHE = 'biodex-v1.0.0-r1';
+   내장 도감·화면·글꼴·아이콘·사진은 기기에 저장하고, 실시간 백과 검색(위키백과·iNaturalist·PBDB·Commons·GBIF·번역)은 항상 네트워크로 직접 보냅니다.
+   찾은 백과 카드·상세는 localStorage(biodex_wiki_search_v1 · biodex_wiki_detail_v1)에 캐시해 재검색 시 즉시 보여 줍니다. */
+/* v1.1.0-r1 — 실시간 백과 검색 확장: 한국어/영어 위키백과 REST·검색 API, iNaturalist·PBDB·Commons·GBIF, 크기·무게 추출, localStorage 캐시, 오프라인 안내, '백과에서 더 찾기' */
+const CACHE = 'biodex-v1.1.0-r1';
 const MEDIA = 'biodex-media-v1';
 const PRECACHE = [
   './',

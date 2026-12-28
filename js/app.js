@@ -19,8 +19,9 @@
 
   const state = {
     view: 'home', tab: 'all', id: null, live: null, query: '', catFilter: 'all',
-    liveResults: null, liveMeta: null, liveStatus: 'idle', searchNonce: 0, loadingId: null, loadNonce: 0
+    liveResults: null, liveMeta: null, liveStatus: 'idle', searchNonce: 0, liveNonce: 0, loadingId: null, loadNonce: 0
   };
+  const isOffline = () => (typeof navigator !== 'undefined' && navigator.onLine === false);
   let dex = loadDex();
 
   /* ───── 저장소 ───── */
@@ -109,9 +110,10 @@
     const catLabel = isLive ? `실시간 · ${cm.ko}` : cm.ko;
     const ccClass = isLive ? 'live' : cm.color;
     const img = m.img ? `<img loading="lazy" src="${esc(m.img)}" alt="${esc(m.name)}" onerror="this.style.display='none';this.nextElementSibling.hidden=false">` : '';
-    const metaLine = isLive
-      ? [m.era || '', m.sizeText || (m.obs ? '관찰 기록 ' + Number(m.obs).toLocaleString('ko-KR') + '건' : '실시간 정보')].filter(Boolean).join(' · ')
-      : `${m.era} · ${m.sizeText}`;
+    const liveMetaParts = isLive
+      ? [m.era || '', m.sizeText || '', (!m.sizeText && m.obs) ? ('관찰 기록 ' + Number(m.obs).toLocaleString('ko-KR') + '건') : ''].filter(Boolean)
+      : [];
+    const metaLine = isLive ? (liveMetaParts.join(' · ') || '실시간 정보') : `${m.era} · ${m.sizeText}`;
     const descLine = opts.showDesc && (m.summary || m.desc) ? `<div class="ds">${esc(trimText(m.summary || m.desc, 74))}</div>` : '';
     const srcNames = isLive ? ((m.sourceList && m.sourceList.length) ? m.sourceList.map((s) => s.label) : (m.src || [])) : [];
     const srcRow = srcNames.length ? `<div class="src-row">${srcNames.slice(0, 3).map((s) => `<span class="live-mark"><i></i>${esc(s)}</span>`).join('')}</div>` : '';
@@ -124,6 +126,7 @@
       </div>
       <div class="card-body">
         <div class="nm">${esc(m.name)}</div>
+        ${isLive && m.alias ? `<div class="alias">‘${esc(m.alias)}’로 찾음</div>` : ''}
         <div class="sc">${esc(m.sci || m.enName || '')}</div>
         ${descLine}
         ${srcRow}
@@ -148,6 +151,7 @@
       .map(([k, v]) => `<button class="chip${state.tab === k ? ' on' : ''}" type="button" data-tab="${k}">${v}</button>`).join('');
     const quick = ['수달', '사마귀', '스피노사우루스', 'narwhal', '티라노사우루스', '장수풍뎅이'];
     let html = '';
+    if (isOffline()) html += `<div class="offline-banner"><span class="em">📡</span><span>지금은 오프라인 상태예요. 내장 도감 ${SPECIES.length}종을 볼 수 있어요.</span></div>`;
     if (state.tab === 'all') {
       const f = featuredSpecies();
       const fCm = catMeta(f.cat);
@@ -191,7 +195,7 @@
     const savedBuiltin = dex.builtin.map((id) => byId.get(id)).filter(Boolean).map(builtinModel);
     const savedLive = dex.live || [];
     const total = savedBuiltin.length + savedLive.length;
-    let html = `<div class="sec-head"><h2>⭐ 내 도감 <span class="sub">${total} COLLECTED</span></h2>
+    let html = `${isOffline() ? `<div class="offline-banner"><span class="em">📡</span><span>지금은 오프라인 상태예요. 내장 도감 ${SPECIES.length}종과 담아 둔 생물을 볼 수 있어요.</span></div>` : ''}<div class="sec-head"><h2>⭐ 내 도감 <span class="sub">${total} COLLECTED</span></h2>
       <div class="filter-chips"><button class="chip" type="button" data-tab="all">← 전체 탐험으로</button></div></div>`;
     if (!total) {
       html += `<div class="empty-box"><div class="em">⭐</div><h3>아직 내 도감이 비어 있어요</h3>
@@ -216,7 +220,7 @@
       if (!tokens.every((t) => hay.indexOf(t) >= 0)) return;
       let score = 0;
       const ko = s.ko.toLowerCase(), en = s.en.toLowerCase(), sci = s.sci.toLowerCase(), tags = s.tags.toLowerCase();
-      if (ko === ql) score = 120;
+      if (ko === ql || en === ql || sci === ql) score = 120;
       else if (ko.indexOf(ql) === 0) score = 95;
       else if (ko.indexOf(ql) >= 0) score = 80;
       else if (sci.toLowerCase().indexOf(ql) >= 0 || en.indexOf(ql) >= 0) score = 70;
@@ -233,35 +237,68 @@
     const local = localSearch(q);
     const cands = state.liveResults;
     const status = state.liveStatus;
+    const meta = state.liveMeta || {};
+    const offlineNow = isOffline();
+    const cachedMode = !!meta.cached;
+    let countText = `내장 도감 <b style="color:#e8d9b8">${local.length}종</b>`;
+    if (status === 'loading' || status === 'partial') countText += ` · <span style="color:#9ad2e8">실시간 백과 찾는 중…</span>`;
+    else if (status === 'done' || status === 'offline') {
+      if (cands && cands.length) countText += ` · 실시간 백과 <b style="color:#9ad2e8">${cands.length}종</b>`;
+      else if (status === 'offline') countText += ` · <span style="color:#9ad2e8">오프라인</span>`;
+      else countText += ` · 실시간 백과 <b style="color:#9ad2e8">0종</b>`;
+    }
     let html = `<section class="search-view">
       <div class="search-head">
         <button class="back-btn" type="button" data-home>${ICONS.back} 탐험 홈으로</button>
         <h2>‘<b>${esc(q)}</b>’ 탐색 결과</h2>
-        <p>내장 도감 <b style="color:#e8d9b8">${local.length}종</b>${status === 'done' && cands ? ` · 실시간 탐험 <b style="color:#9ad2e8">${cands.length}종</b>` : ''}</p>
+        <p>${countText}</p>
       </div>`;
+    if (offlineNow) {
+      html += `<div class="offline-banner" style="margin-top:8px"><span class="em">📡</span><span>오프라인 상태예요. 내장 도감 ${SPECIES.length}종${cands && cands.length ? `과 저장해 둔 백과 카드 ${cands.length}종을` : '만'} 볼 수 있어요.</span></div>`;
+    }
     if (local.length) {
       html += `<div class="sec-head"><h2>📚 내장 도감 <span class="sub">${local.length} MATCH</span></h2></div>${gridHTML(local.map(builtinModel))}`;
     } else {
+      const noLocalMsg = offlineNow
+        ? ((cands && cands.length) ? '내장 도감에는 없어요. 아래 저장해 둔 백과 카드에서 찾았어요.' : '인터넷이 연결되면 백과에서 찾아 드려요.')
+        : '내장 도감에는 없어요. 아래 <b style="color:#9ad2e8">실시간 백과</b>에서 바로 찾아 드려요.';
       html += `<div class="sec-head"><h2>📚 내장 도감 <span class="sub">0 MATCH</span></h2></div>
-        <div class="live-status"><span>내장 도감에는 없어요. 아래 <b style="color:#9ad2e8">실시간 탐험</b>에서 위키백과·iNaturalist·PBDB를 함께 뒤져 찾아 드려요.</span></div>`;
+        <div class="live-status"><span>${noLocalMsg}</span></div>`;
     }
-    html += `<div class="sec-head"><h2><span class="live-mark"><i></i>실시간 탐험</span> 실시간 탐험 <span class="sub">LIVE SEARCH</span></h2></div>`;
-    if (status === 'loading' || status === 'partial') {
-      html += `<div class="live-status"><span class="spinner"></span><span>${status === 'partial' ? '1차 결과를 불러왔어요. 다른 소스도 이어서 확인하는 중…' : '한국어 위키백과 · iNaturalist · PBDB · 영어 위키백과를 동시에 찾는 중…'}</span></div>`;
+    if (status === 'idle' && local.length) {
+      html += `<div class="wiki-cta">
+        <div class="wc-txt"><b>🌐 백과에서 더 찾기</b><span>내장 도감에 없는 다른 생물도 위키백과·iNaturalist에서 사진과 설명을 찾아와요.</span></div>
+        <button class="btn pri wc-btn" type="button" data-live-search>🌐 백과에서 더 찾기</button>
+      </div>`;
     }
-    if (status === 'done' && state.liveMeta && state.liveMeta.counts) {
-      const c = state.liveMeta.counts;
-      html += `<div class="live-summary">한국어 위키백과 ${c.ko}건 · iNaturalist ${c.inat}건 · PBDB ${c.pbdb}건 · 영어 위키백과 ${c.en}건을 확인해 합쳤어요. 결과를 누르면 한국어로 풀어 쓴 상세 정보를 불러옵니다.</div>`;
-    }
-    if (cands && cands.length) {
-      html += `<div class="grid" style="margin-top:10px">${cands.map((c) => cardHTML(c, { showDesc: true })).join('')}</div>`;
-    } else if (status === 'partial') {
-      html += `<div class="grid" style="margin-top:10px">${'<div class="skel"></div>'.repeat(4)}</div>`;
-    } else if (status === 'loading') {
-      html += `<div class="grid" style="margin-top:10px">${'<div class="skel"></div>'.repeat(4)}</div>`;
-    } else if (status === 'done') {
-      html += `<div class="empty-box"><div class="em">🔎</div><h3>‘${esc(q)}’에 대한 실시간 결과가 없어요</h3>
-        <p>생물 이름을 조금 더 짧게 바꾸거나, 영어 이름·학명으로 검색해 보세요.<br>예: 수달, 사마귀, 스피노사우루스, narwhal</p></div>`;
+    if (status !== 'idle') {
+      html += `<div class="sec-head"><h2><span class="live-mark"><i></i>LIVE</span> 🌐 실시간 백과 <span class="sub">LIVE ENCYCLOPEDIA</span></h2></div>`;
+      if (status === 'loading' || status === 'partial') {
+        html += `<div class="live-status"><span class="spinner"></span><span>${status === 'partial' ? '1차 결과를 불러왔어요. 다른 백과도 이어서 확인하는 중…' : '한국어·영어 위키백과와 iNaturalist를 함께 찾는 중…'}</span></div>`;
+      }
+      if (status === 'done' && meta.counts) {
+        const c = meta.counts;
+        const cacheNote = cachedMode ? '저장해 둔 백과 결과를 바로 보여 드려요. ' : '';
+        html += `<div class="live-summary">${cacheNote}한국어 위키백과 ${c.ko || 0}건 · iNaturalist ${c.inat || 0}건 · PBDB ${c.pbdb || 0}건 · 영어 위키백과 ${c.en || 0}건을 확인해 합쳤어요. 결과를 누르면 쉽게 풀어 쓴 설명을 불러와요.</div>`;
+      }
+      if (status === 'offline') {
+        if (cands && cands.length) {
+          html += `<div class="live-status"><span>📡 오프라인 상태예요. 저장해 둔 백과 카드 ${cands.length}종을 보여 드려요. 새로 찾으려면 인터넷에 연결해 주세요.</span></div>`;
+        } else {
+          html += `<div class="empty-box offline-box"><div class="em">📡</div><h3>지금은 오프라인 상태예요</h3>
+            <p>인터넷이 연결되면 백과에서 사진과 설명을 실시간으로 찾아 드려요.<br>지금은 내장 도감 ${SPECIES.length}종만 볼 수 있어요.</p>
+            <button class="btn pri" type="button" data-home>${ICONS.compass} 내장 도감 둘러보기</button></div>`;
+        }
+      }
+      if (cands && cands.length) {
+        html += `<div class="grid" style="margin-top:10px">${cands.map((c) => cardHTML(c, { showDesc: true })).join('')}</div>`;
+      } else if (status === 'partial' || status === 'loading') {
+        html += `<div class="grid" style="margin-top:10px">${'<div class="skel"></div>'.repeat(4)}</div>`;
+      } else if (status === 'done') {
+        html += `<div class="empty-box"><div class="em">🔎</div><h3>‘${esc(q)}’에 대한 실시간 백과 결과가 없어요</h3>
+          <p>생물 이름을 조금 더 짧게 바꾸거나, 영어 이름·학명으로 검색해 보세요.<br>예: 카피바라, 벨로시랩터, 장수말벌, blue whale</p>
+          <button class="btn gh" type="button" data-live-search>🌐 백과에서 더 찾기</button></div>`;
+      }
     }
     html += `</section>`;
     VIEW.innerHTML = html;
@@ -290,7 +327,8 @@
       sizeM: d.sizeM || null, sizeLabel: d.sizeLabel || '몸길이', sizeText: d.sizeText || '', sizeSub: d.sizeSub || '',
       summary: d.summary || '', notes: d.notes || [], specs: d.specs || {}, tax: d.tax || [],
       img: d.img || '', credit: d.credit || '', sourceList: d.sourceList || [], translation: d.translation || 'none',
-      extra: d.extra || {}, obs: d.obs || 0, desc: d.desc || '', wikiUrl: d.koUrl || d.enUrl || '', cm: catMeta(d.cat)
+      extra: d.extra || {}, obs: d.obs || 0, desc: d.desc || '', wikiUrl: d.koUrl || d.enUrl || '', cm: catMeta(d.cat),
+      alias: d.alias || '', cached: !!d.cached, direct: !!d.direct
     };
   }
 
@@ -407,16 +445,21 @@
         const inner = `<span class="ico ${bm[0]}">${bm[0] === 'kw' ? 'K' : bm[0] === 'pb' ? 'PB' : bm[0] === 'in' ? 'iN' : bm[0] === 'wc' ? 'WC' : 'W'}</span>${esc(s.label)}`;
         return s.url ? `<a class="sbadge" href="${esc(s.url)}" target="_blank" rel="noopener noreferrer">${inner}</a>` : `<span class="sbadge">${inner}</span>`;
       }).join('');
-      sourcesHTML = `<div class="sources"><div class="sec-h">출처 <span>SOURCES</span></div><div class="sbadges"><span class="sbadge"><span class="ico bd">BD</span>실시간 탐험</span>${badgesHtml}</div>
+      sourcesHTML = `<div class="sources"><div class="sec-h">출처 <span>SOURCES</span></div><div class="sbadges"><span class="sbadge"><span class="ico bd">BD</span>실시간 백과</span>${badgesHtml}</div>
         <div class="credit-line">${m.credit ? '사진: ' + esc(m.credit) + ' · ' : ''}실시간으로 불러온 정보라 원문과 번역이 조금 다를 수 있어요.</div></div>`;
     }
 
     let liveNote = '';
     if (m.live) {
-      if (m.translation === 'fallback') {
-        liveNote = `<div class="live-note"><b>번역 연결이 잠시 끊겼어요.</b> 영어 원문과 함께 내장 생물학 용어 풀이를 보여 드려요.${m.wikiUrl ? ` <a href="${esc(m.wikiUrl)}" target="_blank" rel="noopener noreferrer" style="color:#cfeaf5;text-decoration:underline">원문 보기</a>` : ''}</div>`;
+      const aliasNote = m.alias ? `<b>‘${esc(m.alias)}’</b>로 검색해서 <b>${esc(m.name)}</b> 문서를 찾았어요. ` : '';
+      const srcLink = m.wikiUrl ? ` <a href="${esc(m.wikiUrl)}" target="_blank" rel="noopener noreferrer" style="color:#cfeaf5;text-decoration:underline">원문 보기</a>` : '';
+      if (m.translation === 'offline') {
+        liveNote = `<div class="live-note"><b>오프라인 상태예요.</b> ${aliasNote}인터넷이 연결되면 설명과 크기 정보를 더 불러와요.${srcLink}</div>`;
+      } else if (m.translation === 'fallback') {
+        liveNote = `<div class="live-note"><b>번역 연결이 잠시 끊겼어요.</b> ${aliasNote}영어 원문과 함께 내장 생물학 용어 풀이를 보여 드려요.${srcLink}</div>`;
       } else {
-        liveNote = `<div class="live-note"><b>실시간 탐험</b>으로 불러온 정보예요. 원문을 한국어로 풀어 보여 주며, 사람이 다듬은 내장 도감과는 문장이 조금 다를 수 있어요.${m.wikiUrl ? ` <a href="${esc(m.wikiUrl)}" target="_blank" rel="noopener noreferrer" style="color:#cfeaf5;text-decoration:underline">원문 보기</a>` : ''}</div>`;
+        const cachedNote = m.cached ? ' 저장해 둔 백과 카드를 바로 보여 드려요.' : '';
+        liveNote = `<div class="live-note"><b>실시간 백과</b>에서 불러온 정보예요. ${aliasNote}원문을 아이 눈높이로 풀어 보여 주며, 사람이 다듬은 내장 도감과는 문장이 조금 다를 수 있어요.${cachedNote}${srcLink}</div>`;
       }
     }
 
@@ -426,8 +469,10 @@
     const heroPh = `<div class="ph-img" id="heroPh" ${m.img ? 'hidden' : ''} style="position:absolute;inset:0"><span class="em" style="font-size:72px">${m.live ? '🔎' : cm.emoji}</span><span class="tx" style="font-size:13px">${esc(m.name)} · 사진 준비 중</span></div>`;
 
     const noTag = m.builtin ? `NO. ${m.no}` : '실시간 도감';
-    const sciLine = `<div class="sci">${esc(m.sci || '')} <span>${[m.author ? '· ' + m.author : '', m.enName ? '· ' + m.enName : ''].filter(Boolean).join(' ')}</span></div>`;
-    const obsText = m.builtin ? `야생 관찰 · ${m.habitat}` : `실시간 탐험 · ${m.obs ? '관찰 기록 ' + Number(m.obs).toLocaleString('ko-KR') + '건' : (m.grp || '생물')}`;
+    const sciMain = m.sci || (m.live ? (m.enName || '') : '');
+    const sciExtra = [m.author ? '· ' + m.author : '', (m.sci && m.enName) ? '· ' + m.enName : ''].filter(Boolean).join(' ');
+    const sciLine = `<div class="sci">${esc(sciMain)}${sciExtra ? ` <span>${esc(sciExtra)}</span>` : ''}</div>`;
+    const obsText = m.builtin ? `야생 관찰 · ${m.habitat}` : `실시간 백과 · ${m.obs ? '관찰 기록 ' + Number(m.obs).toLocaleString('ko-KR') + '건' : (m.grp || '생물')}`;
     const catChipText = (!m.grp || m.grp === cm.ko) ? cm.ko : `${cm.ko} · ${m.grp}`;
 
     /* 관련 생물 */
@@ -506,7 +551,7 @@
             <div class="ph-img" ${cand.img ? 'hidden' : ''} style="position:absolute;inset:0"><span class="em" style="font-size:72px">🔎</span></div>
             <div class="shade"></div>
             <span class="br tl"></span><span class="br tr"></span><span class="br bl"></span><span class="br brr"></span>
-            <div class="top"><span class="obs live"><i></i><span>실시간 탐험 · 정보를 불러오는 중</span></span><span class="cat-chip">${cm.emoji} ${esc((cand.grp && cand.grp !== cm.ko) ? cm.ko + ' · ' + cand.grp : cm.ko)}</span></div>
+            <div class="top"><span class="obs live"><i></i><span>실시간 백과 · 정보를 불러오는 중</span></span><span class="cat-chip">${cm.emoji} ${esc((cand.grp && cand.grp !== cm.ko) ? cm.ko + ' · ' + cand.grp : cm.ko)}</span></div>
             <div class="bot"><div><div class="eyebrow">${esc((cand.enName || cand.sci || cand.name || '').toUpperCase())}</div><h1>${esc(cand.name)}${cand.sci ? ` <em>${esc(cand.sci)}</em>` : ''}</h1><div class="cls">${esc(cm.ko)} · ${esc(cand.grp || '')}</div></div></div>
           </div>
         </aside>
@@ -550,18 +595,18 @@
 
   /* ───── 내비게이션 ───── */
   function goHome(tab) {
-    state.view = 'home'; state.tab = tab || 'all'; state.id = null; state.live = null; state.liveResults = null; state.liveStatus = 'idle'; state.searchNonce++;
+    state.view = 'home'; state.tab = tab || 'all'; state.id = null; state.live = null; state.liveResults = null; state.liveStatus = 'idle'; state.searchNonce++; state.liveNonce++;
     INPUT.value = ''; CLEAR.hidden = true;
     saveState(); renderApp(); scrollTop();
   }
   function setTab(tab) {
-    if (tab === 'my') { state.view = 'home'; state.tab = 'my'; state.id = null; state.live = null; state.liveResults = null; state.searchNonce++; }
-    else { state.view = 'home'; state.tab = ['all', 'animal', 'insect', 'dino'].indexOf(tab) >= 0 ? tab : 'all'; state.id = null; state.live = null; state.liveResults = null; state.searchNonce++; }
+    if (tab === 'my') { state.view = 'home'; state.tab = 'my'; state.id = null; state.live = null; state.liveResults = null; state.searchNonce++; state.liveNonce++; }
+    else { state.view = 'home'; state.tab = ['all', 'animal', 'insect', 'dino'].indexOf(tab) >= 0 ? tab : 'all'; state.id = null; state.live = null; state.liveResults = null; state.searchNonce++; state.liveNonce++; }
     saveState(); renderApp(); scrollTop();
   }
   function openBuiltin(id) {
     if (!byId.has(id)) return;
-    state.view = 'detail'; state.id = id; state.live = null; state.liveResults = null; state.liveStatus = 'idle'; state.searchNonce++;
+    state.view = 'detail'; state.id = id; state.live = null; state.liveResults = null; state.liveStatus = 'idle'; state.searchNonce++; state.liveNonce++;
     INPUT.value = ''; CLEAR.hidden = true;
     saveState(); renderApp(); scrollTop();
   }
@@ -585,38 +630,59 @@
       state.live = liveToModel(detail);
     } catch (e) {
       if (nonce !== state.loadNonce) return;
-      state.live = liveToModel(Object.assign({}, cand, { summary: cand.desc || '상세 정보를 불러오지 못했어요. 잠시 뒤 다시 눌러 주세요.', translation: 'fallback' }));
+      state.live = liveToModel(Object.assign({}, cand, {
+        summary: cand.desc || cand.summary || (isOffline() ? '오프라인 상태예요. 인터넷이 연결되면 상세 정보를 불러올 수 있어요.' : '상세 정보를 불러오지 못했어요. 잠시 뒤 다시 눌러 주세요.'),
+        translation: isOffline() ? 'offline' : 'fallback'
+      }));
     }
     saveState(); renderApp();
   }
+
+  async function startLiveSearch(query, force) {
+    const q = String(query || state.query || '').trim();
+    if (!q || !L) return;
+    const nonce = ++state.liveNonce;
+    state.liveStatus = 'loading'; state.liveResults = null; state.liveMeta = null;
+    if (state.view === 'search' && state.query === q) renderSearch();
+    try {
+      const live = await L.searchLive(q, (cands, meta) => {
+        if (nonce !== state.liveNonce || state.view !== 'search' || state.query !== q) return;
+        state.liveResults = Array.isArray(cands) ? cands : [];
+        if (meta) {
+          state.liveMeta = Object.assign({}, state.liveMeta || {}, meta);
+          if (meta.done) state.liveStatus = meta.offline ? 'offline' : 'done';
+          else state.liveStatus = 'partial';
+        }
+        renderSearch();
+      }, force ? { force: true } : undefined);
+      if (nonce !== state.liveNonce || state.view !== 'search' || state.query !== q) return;
+      if (state.liveStatus === 'loading' || state.liveStatus === 'partial') {
+        state.liveResults = Array.isArray(live) ? live : (state.liveResults || []);
+        state.liveStatus = isOffline() ? 'offline' : 'done';
+        renderSearch();
+      }
+    } catch (e) {
+      if (nonce !== state.liveNonce || state.view !== 'search' || state.query !== q) return;
+      state.liveResults = state.liveResults || [];
+      state.liveStatus = isOffline() ? 'offline' : 'done';
+      state.liveMeta = Object.assign({}, state.liveMeta || {}, { counts: { ko: 0, inat: 0, pbdb: 0, en: 0 } });
+      renderSearch();
+    }
+  }
+
   function openSearch(q) {
     const query = String(q || '').trim();
     if (!query) return;
     INPUT.value = query; CLEAR.hidden = false;
-    const nonce = ++state.searchNonce;
+    state.searchNonce++; state.liveNonce++;
     state.view = 'search'; state.query = query; state.id = null; state.live = null;
-    state.liveResults = null; state.liveMeta = null; state.liveStatus = 'loading';
+    state.liveResults = null; state.liveMeta = null; state.liveStatus = 'idle';
     saveState(); renderApp(); scrollTop();
-    const run = async () => {
-      try {
-        const live = await L.searchLive(query, (cands, meta) => {
-          if (nonce !== state.searchNonce || state.view !== 'search') return;
-          state.liveResults = cands;
-          if (meta && meta.counts) state.liveMeta = meta;
-          state.liveStatus = meta && meta.done ? 'done' : 'partial';
-          renderSearch();
-        });
-        if (nonce !== state.searchNonce || state.view !== 'search') return;
-        state.liveResults = live || [];
-        state.liveStatus = 'done';
-        renderSearch();
-      } catch (e) {
-        if (nonce !== state.searchNonce || state.view !== 'search') return;
-        state.liveResults = []; state.liveStatus = 'done'; state.liveMeta = { counts: { ko: 0, inat: 0, pbdb: 0, en: 0 } };
-        renderSearch();
-      }
-    };
-    run();
+    // 먼저 내장 71종에서 찾는다. 없거나 이름이 정확히 같지 않으면 바로 실시간 백과로 이어서 찾는다.
+    const local = localSearch(query);
+    const ql = query.toLowerCase();
+    const exactLocal = local.some((s) => s.ko.toLowerCase() === ql || s.en.toLowerCase() === ql || s.sci.toLowerCase() === ql);
+    if (!local.length || !exactLocal) startLiveSearch(query, false);
   }
 
   function renderApp(resetScroll) {
@@ -649,6 +715,8 @@
     if (tabB) { setTab(tabB.getAttribute('data-tab')); return; }
     const ex = t.closest('[data-search-example]');
     if (ex) { openSearch(ex.getAttribute('data-search-example')); return; }
+    const liveBtn = t.closest('[data-live-search]');
+    if (liveBtn) { startLiveSearch(state.query, true); return; }
     const home = t.closest('[data-home]');
     if (home) { goHome(state.tab === 'my' ? 'all' : state.tab); return; }
     const brand = t.closest('#brandHome');
@@ -692,6 +760,15 @@
       if (state.view !== 'home') scrollTop();
     }
   }
+  // 온라인/오프라인 전환 시 안내 갱신
+  window.addEventListener('offline', () => {
+    if (state.view === 'home') renderApp();
+    else if (state.view === 'search' && state.liveStatus === 'idle') renderSearch();
+  });
+  window.addEventListener('online', () => {
+    if (state.view === 'home') renderApp();
+    else if (state.view === 'search' && state.liveStatus === 'offline') renderSearch();
+  });
   // service worker 등록
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => { navigator.serviceWorker.register('./sw.js').catch(() => {}); });
